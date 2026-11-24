@@ -68,6 +68,12 @@ SELTZ_SCOPES = ("companies", "news")
 EXA_DEFAULT_SEARCH_TYPE = "deep-reasoning"
 EXA_SEARCH_TYPES = ("deep-reasoning", "instant")
 
+# Tavily is measured at both supported benchmark search depths.  Keeping the
+# query and answer mode fixed makes the accuracy/cost tradeoff attributable to
+# depth alone.
+TAVILY_SEARCH_DEPTHS = ("basic", "advanced")
+TAVILY_MAX_RESULTS = 10
+
 # Exa's Agent API is a third, separate arm: an agent that researches at request
 # time rather than a search call. Priced per request by effort, and the effort
 # MUST be pinned. The default "auto" is metered up to a $5 per-run ceiling, so
@@ -346,6 +352,42 @@ def exa(case: dict[str, str], search_type: str = EXA_DEFAULT_SEARCH_TYPE) -> tup
     return output["content"], {**response, "_request_type": search_type}
 
 
+def tavily_payload(case: dict[str, str], search_depth: str) -> dict[str, Any]:
+    """Request body for one Tavily arm. Search depth is the only arm variable.
+
+    Tavily Search returns its generated answer as text, rather than accepting a
+    JSON schema.  The query therefore names the schema's keys, and
+    ``include_answer`` asks Tavily to synthesize from the returned sources.
+    Parsing is strict below: a prose answer is an error, not a scored row.
+    """
+    return {
+        "query": instruction(case) + " Return only a JSON object with exactly these keys: "
+        + ", ".join(OUTPUT_SCHEMA["properties"]) + ".",
+        "search_depth": search_depth,
+        "max_results": TAVILY_MAX_RESULTS,
+        "include_answer": True,
+    }
+
+
+def tavily(case: dict[str, str], search_depth: str = "basic") -> tuple[dict[str, Any], dict[str, Any]]:
+    """Tavily Search at a pinned depth, retaining citations outside the score."""
+    headers = {"Authorization": f"Bearer {os.environ['TAVILY_API_KEY']}", "Content-Type": "application/json"}
+    response = request_json("https://api.tavily.com/search", headers, tavily_payload(case, search_depth))
+    answer = response.get("answer")
+    if not isinstance(answer, str):
+        raise TypeError(f"Tavily {search_depth} returned no answer text")
+    sources = [result.get("url") for result in response.get("results") or [] if isinstance(result, dict) and isinstance(result.get("url"), str)]
+    parsed = parse_json_answer(answer)
+    if "unparsed_text" in parsed:
+        # Prose is not a score: a run that answered in prose is an error, not an ok with empty fields.
+        raise RuntimeError(f"Tavily {search_depth} answer was not a JSON object: {answer[:200]!r}")
+    return parsed, {
+        "response": response,
+        "search_depth": search_depth,
+        "sources": list(dict.fromkeys(sources)),
+    }
+
+
 def exa_agent_payload(case: dict[str, str], effort: str) -> dict[str, Any]:
     """Request body for the Exa Agent arm.
 
@@ -447,6 +489,8 @@ PROVIDERS = {
     "exa": exa,
     "exa-instant": partial(exa, search_type="instant"),
     "exa-agent": exa_agent,
+    "tavily-basic": partial(tavily, search_depth="basic"),
+    "tavily-advanced": partial(tavily, search_depth="advanced"),
     "parallel": parallel,
     "firecrawl": firecrawl,
     "firecrawl-spark-2": partial(firecrawl, model=FIRECRAWL_SPARK_2_MODEL),
@@ -459,6 +503,7 @@ PROVIDERS = {
 }
 REQUIRED_ENV = {
     "exa": "EXA_API_KEY", "exa-instant": "EXA_API_KEY", "exa-agent": "EXA_API_KEY",
+    "tavily-basic": "TAVILY_API_KEY", "tavily-advanced": "TAVILY_API_KEY",
     "parallel": "PARALLEL_API_KEY",
     "firecrawl": "FIRECRAWL_API_KEY", "firecrawl-spark-2": "FIRECRAWL_API_KEY",
     "seltz-companies": "SELTZ_API_KEY", "seltz-news": "SELTZ_API_KEY", "seltz-search-web": "SELTZ_API_KEY",
@@ -467,6 +512,7 @@ REQUIRED_ENV = {
 }
 DEFAULT_CONCURRENCY = {
     "exa": 12, "exa-instant": 12, "parallel": 8,
+    "tavily-basic": 8, "tavily-advanced": 6,
     # Agentic search runs are long and metered; keep these low until a smoke
     # test shows what each vendor tolerates.
     "exa-agent": 4, "firecrawl": 4, "firecrawl-spark-2": 4,
