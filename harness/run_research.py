@@ -5,10 +5,7 @@ Re-running with the default --resume mode never calls a provider for a saved
 successful result. The raw response and wall-clock latency are retained for
 auditability and later benchmark scoring.
 
-Parallel is measured through two endpoints, as two separate benchmark providers:
-``parallel`` (Task API) and ``parallel-responses-medium`` (Responses API at
-medium reasoning effort). They share this module's OUTPUT_SCHEMA and
-instruction() verbatim, so the endpoint is the only variable between them.
+Parallel is measured through its Task API (``parallel``, processor ``core``).
 """
 
 from __future__ import annotations
@@ -47,11 +44,6 @@ OUTPUT_SCHEMA = {
     "required": ["latest_stage", "latest_announced_on", "latest_amount", "currency", "total_raised", "funding_round_count"],
     "additionalProperties": False,
 }
-# Parallel bills Responses by reasoning effort: $10/$50/$250 per 1,000 requests
-# for low/medium/high. Only the medium arm is measured; the high arm was
-# published on 2026-08-15 and withdrawn on 2026-08-17.
-RESPONSES_REASONING_EFFORT = "medium"
-
 # Firecrawl bills dynamic credits per agent run and defaults maxCredits to 2,500.
 # That default is a per-run ceiling, so across a 300-domain cohort it is a
 # runaway rather than a budget. Set it explicitly and low; the response reports
@@ -67,8 +59,7 @@ FIRECRAWL_MAX_CREDITS = 1500
 FIRECRAWL_TIMEOUT_S = 600
 FIRECRAWL_POLL_ATTEMPTS = 120
 
-# Seltz runs as two providers that differ only in search scope, the same way
-# Parallel runs as two endpoints. Keep query, response_format and system_prompt
+# Seltz runs as two providers that differ only in search scope. Keep query, response_format and system_prompt
 # identical between them.
 SELTZ_SCOPES = ("companies", "news")
 
@@ -176,53 +167,6 @@ def parallel(case: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             return result["output"]["content"], {"created": created, "result": result}
         time.sleep(5)
     raise TimeoutError(f"Parallel Task {run_id} did not complete within three minutes")
-
-
-def parallel_responses(case: dict[str, str], effort: str = RESPONSES_REASONING_EFFORT) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Same instruction and schema as parallel(); only the endpoint differs.
-
-    Parallel's docs specify ``x-api-key`` for this endpoint, but every adapter
-    already working against it in this repo authenticates with a bearer token
-    and Parallel accepts both. Match the proven code rather than the docs.
-    """
-    headers = {"Authorization": f"Bearer {os.environ['PARALLEL_API_KEY']}", "Content-Type": "application/json"}
-    payload = {
-        "model": "parallel",
-        "input": instruction(case),
-        "reasoning": {"effort": effort},
-        "text": {"format": {"type": "json_schema", "name": "funding_event", "schema": OUTPUT_SCHEMA}},
-    }
-    body = request_json("https://api.parallel.ai/v1/responses", headers, payload)
-    text, citations = responses_output(body)
-    if text is None:
-        raise ValueError("Parallel Responses returned no output text")
-    try:
-        normalized = json.loads(text)
-    except json.JSONDecodeError:
-        # A schema-enforced request that answers in prose is itself the result.
-        # Record it verbatim rather than regex-salvaging a score out of it.
-        normalized = {"unparsed_text": text}
-    # Citations live in the raw envelope, never in ``normalized``: the scored
-    # schema has to stay byte-identical to the Task API arm's.
-    return normalized, {"response": body, "response_id": body.get("id"), "reasoning_effort": effort, "sources": citations}
-
-
-def responses_output(body: dict[str, Any]) -> tuple[str | None, list[str]]:
-    """Lift the output text and URL citations out of a Responses envelope."""
-    text: str | None = None
-    citations: list[str] = []
-    for item in body.get("output") or []:
-        if not isinstance(item, dict):
-            continue
-        for chunk in item.get("content") or []:
-            if not isinstance(chunk, dict):
-                continue
-            if text is None and isinstance(chunk.get("text"), str):
-                text = chunk["text"]
-            for annotation in chunk.get("annotations") or []:
-                if isinstance(annotation, dict) and isinstance(annotation.get("url"), str):
-                    citations.append(annotation["url"])
-    return text, list(dict.fromkeys(citations))
 
 
 def firecrawl(
@@ -467,7 +411,6 @@ PROVIDERS = {
     "exa-instant": partial(exa, search_type="instant"),
     "exa-agent": exa_agent,
     "parallel": parallel,
-    "parallel-responses-medium": parallel_responses,
     "firecrawl": firecrawl,
     "firecrawl-spark-2": partial(firecrawl, model=FIRECRAWL_SPARK_2_MODEL),
     "seltz-companies": partial(seltz, scope="companies"),
@@ -479,14 +422,13 @@ PROVIDERS = {
 REQUIRED_ENV = {
     "exa": "EXA_API_KEY", "exa-instant": "EXA_API_KEY", "exa-agent": "EXA_API_KEY",
     "parallel": "PARALLEL_API_KEY",
-    "parallel-responses-medium": "PARALLEL_API_KEY",
     "firecrawl": "FIRECRAWL_API_KEY", "firecrawl-spark-2": "FIRECRAWL_API_KEY",
     "seltz-companies": "SELTZ_API_KEY", "seltz-news": "SELTZ_API_KEY",
     "nimble-lite": nimble_search.REQUIRED_ENV, "nimble-standard": nimble_search.REQUIRED_ENV,
     "nimble-agents": nimble_agents.REQUIRED_ENV,
 }
 DEFAULT_CONCURRENCY = {
-    "exa": 12, "exa-instant": 12, "parallel": 8, "parallel-responses-medium": 8,
+    "exa": 12, "exa-instant": 12, "parallel": 8,
     # Agentic search runs are long and metered; keep these low until a smoke
     # test shows what each vendor tolerates.
     "exa-agent": 4, "firecrawl": 4, "firecrawl-spark-2": 4,
