@@ -19,7 +19,7 @@ Amount and date are not scored on their own. The judge reads them only for rule 
 | Kind | Providers | Code |
 |---|---|---|
 | Data APIs | `fiber`, `predictleads`, `apollo`, `people-data-labs`, `ocean`, `explorium`, `company-enrich`, `fundable` | `harness/data_apis.py`, `harness/run_data_apis.py` |
-| Research APIs | `exa`, `exa-instant`, `exa-agent`, `parallel`, `parallel-responses-medium`, `firecrawl`, `firecrawl-spark-2`, `seltz-companies`, `seltz-news`, `seltz-search-web`, `nimble-lite`, `nimble-standard`, `nimble-agents-medium` | `harness/run_research.py`, `harness/nimble*.py` |
+| Research APIs | `exa`, `exa-instant`, `exa-agent`, `parallel`, `parallel-pro`, `parallel-responses-medium`, `firecrawl`, `firecrawl-spark-2`, `seltz-companies`, `seltz-news`, `seltz-search-web`, `nimble-lite`, `nimble-standard`, `nimble-agents-medium` | `harness/run_research.py`, `harness/nimble*.py` |
 | Batch APIs | `crustdata`, `zoominfo` | `harness/run_crustdata.py`, `harness/run_zoominfo.py` |
 
 ## Dataset

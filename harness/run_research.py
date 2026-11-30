@@ -5,10 +5,11 @@ Re-running with the default --resume mode never calls a provider for a saved
 successful result. The raw response and wall-clock latency are retained for
 auditability and later benchmark scoring.
 
-Parallel is measured through two endpoints, as two separate benchmark providers:
-``parallel`` (Task API) and ``parallel-responses-medium`` (Responses API at
-medium reasoning effort). They share this module's OUTPUT_SCHEMA and
-instruction() verbatim, so the endpoint is the only variable between them.
+Parallel is measured through two endpoints, as three separate benchmark providers:
+``parallel`` (Task API, core processor), ``parallel-pro`` (Task API, pro
+processor) and ``parallel-responses-medium`` (Responses API at medium reasoning
+effort). They share this module's OUTPUT_SCHEMA and instruction() verbatim, so
+the endpoint or processor is the only variable between them.
 """
 
 from __future__ import annotations
@@ -153,11 +154,11 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
     raise RuntimeError("unreachable")
 
 
-def parallel(case: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+def parallel(case: dict[str, str], processor: str = "core") -> tuple[dict[str, Any], dict[str, Any]]:
     headers = {"x-api-key": os.environ["PARALLEL_API_KEY"], "Content-Type": "application/json"}
     payload = {
         "input": {"company_name": case["company_name"], "company_website": case["company_domain"], "instruction": instruction(case)},
-        "processor": "core",
+        "processor": processor,
         "task_spec": {
             "input_schema": {"type": "json", "json_schema": {"type": "object", "properties": {"company_name": {"type": "string"}, "company_website": {"type": "string"}, "instruction": {"type": "string"}}, "required": ["company_name", "company_website", "instruction"]}},
             "output_schema": {"type": "json", "json_schema": OUTPUT_SCHEMA},
@@ -175,7 +176,7 @@ def parallel(case: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         if result and (result.get("status") in {"completed", "succeeded"} or result.get("output")):
             return result["output"]["content"], {"created": created, "result": result}
         time.sleep(5)
-    raise TimeoutError(f"Parallel Task {run_id} did not complete within three minutes")
+    raise TimeoutError(f"Parallel Task {run_id} ({processor}) did not complete after 36 result polls")
 
 
 def parallel_responses(case: dict[str, str], effort: str = RESPONSES_REASONING_EFFORT) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -504,6 +505,7 @@ PROVIDERS = {
     "exa-instant": partial(exa, search_type="instant"),
     "exa-agent": exa_agent,
     "parallel": parallel,
+    "parallel-pro": partial(parallel, processor="pro"),
     "parallel-responses-medium": parallel_responses,
     "firecrawl": firecrawl,
     "firecrawl-spark-2": partial(firecrawl, model=FIRECRAWL_SPARK_2_MODEL),
@@ -516,7 +518,7 @@ PROVIDERS = {
 }
 REQUIRED_ENV = {
     "exa": "EXA_API_KEY", "exa-instant": "EXA_API_KEY", "exa-agent": "EXA_API_KEY",
-    "parallel": "PARALLEL_API_KEY",
+    "parallel": "PARALLEL_API_KEY", "parallel-pro": "PARALLEL_API_KEY",
     "parallel-responses-medium": "PARALLEL_API_KEY",
     "firecrawl": "FIRECRAWL_API_KEY", "firecrawl-spark-2": "FIRECRAWL_API_KEY",
     "seltz-companies": "SELTZ_API_KEY", "seltz-news": "SELTZ_API_KEY", "seltz-search-web": "SELTZ_API_KEY",
@@ -524,7 +526,7 @@ REQUIRED_ENV = {
     nimble_agents.VENDOR_SLUG: nimble_agents.REQUIRED_ENV,
 }
 DEFAULT_CONCURRENCY = {
-    "exa": 12, "exa-instant": 12, "parallel": 8, "parallel-responses-medium": 8,
+    "exa": 12, "exa-instant": 12, "parallel": 8, "parallel-pro": 8, "parallel-responses-medium": 8,
     # Agentic search runs are long and metered; keep these low until a smoke
     # test shows what each vendor tolerates.
     "exa-agent": 4, "firecrawl": 4, "firecrawl-spark-2": 4,
