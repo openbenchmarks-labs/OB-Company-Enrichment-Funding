@@ -1,4 +1,4 @@
-"""Judge each provider's latest funding stage against the answer key with GPT-5.6.
+"""Judge each provider's latest funding stage against the answer key with gpt-5.6-terra.
 
 Reads the company CSV (answer key) and the saved run cells under runs/raw, sends
 one Responses API call per 50 records, and writes every judgment to runs/judgments.
@@ -123,7 +123,7 @@ def record(case: dict[str, str], run: dict[str, Any]) -> dict[str, Any]:
 
 def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[str, Any]:
     response = OpenAI(api_key=os.environ["OPENAI_API_KEY"]).responses.create(
-        model=os.getenv("OPENAI_JUDGE_MODEL", "gpt-5.6"),
+        model=os.getenv("OPENAI_JUDGE_MODEL", "gpt-5.6-terra"),
         reasoning={"effort": os.getenv("OPENAI_JUDGE_REASONING_EFFORT", "medium")},
         text={"verbosity": "low", "format": {"type": "json_schema", "name": "funding_stage_judgments", "strict": True, "schema": RESULT_SCHEMA}},
         max_output_tokens=12_000,
