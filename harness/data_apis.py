@@ -13,6 +13,12 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT_SECONDS = 45
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+MAX_ATTEMPTS = 4
+MAX_RETRY_DELAY_SECONDS = 60
+RATE_LIMIT_HEADERS = frozenset(
+    {"retry-after", "x-ratelimit-limit", "x-ratelimit-remaining", "ratelimit-limit", "ratelimit-remaining", "x-call-credits-spent"}
+)
 
 
 def load_environment() -> None:
@@ -26,20 +32,46 @@ def response_body(response: requests.Response) -> Any:
         return {"non_json_body": response.text[:2000]}
 
 
-def request(method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+def retry_delay(attempt: int, response: requests.Response | None = None) -> float:
+    """Honour numeric Retry-After when present, otherwise exponential backoff."""
+    if response is not None:
+        raw_retry_after = response.headers.get("Retry-After")
+        if raw_retry_after is not None:
+            try:
+                return max(0.0, min(float(raw_retry_after), MAX_RETRY_DELAY_SECONDS))
+            except ValueError:
+                pass
+    return min(float(2 ** attempt), MAX_RETRY_DELAY_SECONDS)
+
+
+def request(method: str, url: str, attempts: int = MAX_ATTEMPTS, **kwargs: Any) -> dict[str, Any]:
     started = time.perf_counter()
-    response = requests.request(method, url, timeout=TIMEOUT_SECONDS, **kwargs)
-    body = response_body(response)
-    return {
-        "http_status": response.status_code,
-        "latency_ms": round((time.perf_counter() - started) * 1000),
-        "response": body,
-        "rate_limit": {
-            key.lower(): value
-            for key, value in response.headers.items()
-            if key.lower() in {"retry-after", "x-ratelimit-limit", "x-ratelimit-remaining", "ratelimit-limit", "ratelimit-remaining", "x-call-credits-spent"}
-        },
-    }
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.request(method, url, timeout=TIMEOUT_SECONDS, **kwargs)
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == attempts:
+                raise
+            time.sleep(retry_delay(attempt))
+            continue
+        if response.status_code in RETRY_STATUSES and attempt < attempts:
+            time.sleep(retry_delay(attempt, response))
+            continue
+        body = response_body(response)
+        result: dict[str, Any] = {
+            "http_status": response.status_code,
+            "latency_ms": round((time.perf_counter() - started) * 1000),
+            "response": body,
+            "rate_limit": {
+                key.lower(): value
+                for key, value in response.headers.items()
+                if key.lower() in RATE_LIMIT_HEADERS
+            },
+        }
+        if attempt > 1:
+            result["attempts"] = attempt
+        return result
+    raise RuntimeError("unreachable")
 
 
 def fiber(domain: str) -> dict[str, Any]:
