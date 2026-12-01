@@ -19,7 +19,7 @@ Amount and date are not scored on their own. The judge reads them only for rule 
 | Kind | Providers | Code |
 |---|---|---|
 | Data APIs | `fiber`, `predictleads`, `apollo`, `people-data-labs`, `ocean`, `explorium`, `company-enrich`, `fundable` | `harness/data_apis.py`, `harness/run_data_apis.py` |
-| Research APIs | `exa`, `exa-instant`, `exa-agent`, `parallel`, `firecrawl`, `firecrawl-spark-2`, `seltz-companies`, `seltz-news`, `nimble-lite`, `nimble-standard`, `nimble-agents` | `harness/run_research.py`, `harness/nimble*.py` |
+| Research APIs | `exa`, `exa-instant`, `exa-agent`, `parallel`, `firecrawl`, `firecrawl-spark-2`, `seltz-companies`, `seltz-news`, `seltz-search-web`, `nimble-lite`, `nimble-standard`, `nimble-agents-medium` | `harness/run_research.py`, `harness/nimble*.py` |
 | Batch APIs | `crustdata`, `zoominfo` | `harness/run_crustdata.py`, `harness/run_zoominfo.py` |
 
 ## Dataset
@@ -44,7 +44,7 @@ Calls below are billed by each provider. `--dry-run` shows the plan and calls no
 .venv/bin/python -m harness.run_data_apis --only apollo,fundable
 .venv/bin/python -m harness.run_crustdata
 .venv/bin/python -m harness.run_zoominfo --run      # needs the ZoomInfo gtm CLI
-.venv/bin/python -m judge.judge                     # needs OPENAI_API_KEY
+.venv/bin/python -m judge.judge                     # needs Azure OpenAI or OpenAI credentials
 .venv/bin/python -m judge.board
 ```
 
