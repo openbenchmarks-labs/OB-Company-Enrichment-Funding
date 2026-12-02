@@ -3,16 +3,40 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import requests
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
 
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT_SECONDS = 45
+
+_SESSIONS: dict[str, requests.Session] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def session_for(url: str, connections: int = 10) -> requests.Session:
+    """The kept-open session for the URL's host, keeping up to `connections` connections (set by its first use).
+    Its first use opens a connection with an untimed HEAD request, so a timed call pays no DNS, TCP or TLS setup."""
+    parts = urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    with _SESSIONS_LOCK:
+        session = _SESSIONS.get(origin)
+        if session is None:
+            session = requests.Session()
+            session.mount(f"{parts.scheme}://", HTTPAdapter(pool_maxsize=connections))
+            try:
+                session.head(origin, timeout=10, allow_redirects=False)
+            except requests.RequestException:
+                pass
+            _SESSIONS[origin] = session
+    return session
 
 
 def load_environment() -> None:
@@ -27,8 +51,9 @@ def response_body(response: requests.Response) -> Any:
 
 
 def request(method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+    session = session_for(url)
     started = time.perf_counter()
-    response = requests.request(method, url, timeout=TIMEOUT_SECONDS, **kwargs)
+    response = session.request(method, url, timeout=TIMEOUT_SECONDS, **kwargs)
     body = response_body(response)
     return {
         "http_status": response.status_code,

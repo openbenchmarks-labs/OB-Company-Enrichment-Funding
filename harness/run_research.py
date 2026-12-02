@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import time
@@ -21,11 +22,12 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
-from harness import llm, nimble_agents, nimble_search
+import requests
+
+from harness import llm, nimble, nimble_agents, nimble_search
 from harness.cases import parse_cases
-from harness.data_apis import load_environment
+from harness.data_apis import load_environment, session_for
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,28 +121,31 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
     Exa Agent freshness run with "Connection reset by peer". HTTPError subclasses
     URLError, so it has to be caught first or every 4xx would be retried.
 
-    Honours Retry-After when the server sends it, otherwise exponential.
+    Honours Retry-After when the server sends it, otherwise exponential. Errors keep urllib's types (HTTPError
+    with the status and headers, URLError for the transport) because callers branch on them; the request itself
+    goes over the host's kept-open session.
     """
     body = json.dumps(payload).encode() if payload is not None else None
+    session = session_for(url)
     for attempt in range(1, attempts + 1):
-        request = Request(url, data=body, headers=headers, method="POST" if payload is not None else "GET")
         try:
-            with urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read())
-        except HTTPError as error:
-            if error.code not in RETRY_STATUSES or attempt == attempts:
-                raise
-            retry_after = error.headers.get("Retry-After") if error.headers else None
-            try:
-                delay = float(retry_after) if retry_after else 2 ** attempt
-            except ValueError:
-                delay = 2 ** attempt
-            time.sleep(min(delay, 60))
-        except (URLError, TimeoutError, ConnectionError) as error:
+            response = session.request("POST" if payload is not None else "GET", url, data=body, headers=headers,
+                                       timeout=timeout)
+        except (requests.ConnectionError, requests.Timeout) as error:
             if attempt == attempts:
-                raise
-            del error
+                raise URLError(error) from error
             time.sleep(min(2 ** attempt, 60))
+            continue
+        if response.ok:
+            return response.json()
+        if response.status_code not in RETRY_STATUSES or attempt == attempts:
+            raise HTTPError(url, response.status_code, response.reason, response.headers, io.BytesIO(response.content))
+        retry_after = response.headers.get("Retry-After")
+        try:
+            delay = float(retry_after) if retry_after else 2 ** attempt
+        except ValueError:
+            delay = 2 ** attempt
+        time.sleep(min(delay, 60))
     raise RuntimeError("unreachable")
 
 
@@ -474,6 +479,16 @@ DEFAULT_CONCURRENCY = {
     "nimble-lite": 4, "nimble-standard": 4,
     nimble_agents.VENDOR_SLUG: nimble_agents.DEFAULT_CONCURRENCY,
 }
+# Host each provider's calls go to, so its connections are open before the first timed case.
+PROVIDER_HOSTS = {
+    "exa": "https://api.exa.ai", "exa-instant": "https://api.exa.ai", "exa-agent": "https://api.exa.ai",
+    "parallel": "https://api.parallel.ai",
+    "firecrawl": "https://api.firecrawl.dev", "firecrawl-spark-2": "https://api.firecrawl.dev",
+    "seltz-companies": "https://api.seltz.ai", "seltz-news": "https://api.seltz.ai",
+    "seltz-search-web": "https://api.seltz.ai",
+    "nimble-lite": nimble.SEARCH_URL, "nimble-standard": nimble.SEARCH_URL,
+    nimble_agents.VENDOR_SLUG: nimble_agents.RUNS_URL,
+}
 
 
 def output_path(provider: str, case: dict[str, str], raw_dir: Path | None = None) -> Path:
@@ -620,6 +635,7 @@ def main() -> int:
         return 0
     if missing_keys and pending:
         raise RuntimeError(f"{', '.join(missing_keys)} is required")
+    session_for(PROVIDER_HOSTS[args.provider], connections=concurrency)
     results: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         futures = [executor.submit(run_one, args.provider, case, raw_dir) for case in pending]

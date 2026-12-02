@@ -7,6 +7,7 @@ names in this repo are deployment names.
 from __future__ import annotations
 
 import os
+from functools import cache
 from typing import Any
 
 
@@ -22,9 +23,16 @@ def missing() -> list[str]:
     return [] if provider() else ["AZURE_OPENAI_BASE_URL and AZURE_OPENAI_API_KEY, or OPENAI_API_KEY"]
 
 
-def client(**options: Any) -> Any:
+@cache
+def _client() -> Any:
     from openai import OpenAI
 
     if provider() == "azure":
-        return OpenAI(base_url=os.environ["AZURE_OPENAI_BASE_URL"].rstrip("/"), api_key=os.environ["AZURE_OPENAI_API_KEY"], **options)
-    return OpenAI(api_key=os.environ["OPENAI_API_KEY"], **options)
+        return OpenAI(base_url=os.environ["AZURE_OPENAI_BASE_URL"].rstrip("/"), api_key=os.environ["AZURE_OPENAI_API_KEY"])
+    return OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+
+
+def client(**options: Any) -> Any:
+    """The shared client with these options. Every caller uses the same connection pool, so an extraction call
+    does not open a new connection inside a provider's timed latency."""
+    return _client().with_options(**options)
