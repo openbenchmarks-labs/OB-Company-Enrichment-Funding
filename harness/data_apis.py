@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 import requests
 from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,22 +21,53 @@ TIMEOUT_SECONDS = 45
 
 _SESSIONS: dict[str, requests.Session] = {}
 _SESSIONS_LOCK = threading.Lock()
+_CONNECT = threading.local()
+
+
+def connect_ms() -> float:
+    """Milliseconds this thread has spent opening connections (DNS, TCP and TLS) so far. A timer subtracts the
+    change over the call it times, so no latency includes our connection setup, whichever call opens one."""
+    return getattr(_CONNECT, "ms", 0.0)
+
+
+def _timed(connection_cls: type) -> type:
+    class TimedConnection(connection_cls):
+        def connect(self) -> None:
+            started = time.perf_counter()
+            try:
+                super().connect()
+            finally:
+                _CONNECT.ms = connect_ms() + (time.perf_counter() - started) * 1000
+
+    return TimedConnection
+
+
+class _HTTPPool(HTTPConnectionPool):
+    ConnectionCls = _timed(HTTPConnection)
+
+
+class _HTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _timed(HTTPSConnection)
+
+
+class _TimedAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {"http": _HTTPPool, "https": _HTTPSPool}
 
 
 def session_for(url: str, connections: int = 10) -> requests.Session:
-    """The kept-open session for the URL's host, keeping up to `connections` connections (set by its first use).
-    Its first use opens a connection with an untimed HEAD request, so a timed call pays no DNS, TCP or TLS setup."""
+    """The kept-open session for the URL's host, so calls reuse its connections, keeping up to
+    `connections` of them (set by its first use)."""
     parts = urlsplit(url)
     origin = f"{parts.scheme}://{parts.netloc}"
     with _SESSIONS_LOCK:
         session = _SESSIONS.get(origin)
         if session is None:
             session = requests.Session()
-            session.mount(f"{parts.scheme}://", HTTPAdapter(pool_maxsize=connections))
-            try:
-                session.head(origin, timeout=10, allow_redirects=False)
-            except requests.RequestException:
-                pass
+            adapter = _TimedAdapter(pool_maxsize=connections)
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
             _SESSIONS[origin] = session
     return session
 
@@ -52,12 +85,13 @@ def response_body(response: requests.Response) -> Any:
 
 def request(method: str, url: str, **kwargs: Any) -> dict[str, Any]:
     session = session_for(url)
+    connect_before = connect_ms()
     started = time.perf_counter()
     response = session.request(method, url, timeout=TIMEOUT_SECONDS, **kwargs)
     body = response_body(response)
     return {
         "http_status": response.status_code,
-        "latency_ms": round((time.perf_counter() - started) * 1000),
+        "latency_ms": round((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
         "response": body,
         "rate_limit": {
             key.lower(): value

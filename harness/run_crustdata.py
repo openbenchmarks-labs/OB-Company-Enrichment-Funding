@@ -9,10 +9,9 @@ import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.request import Request, urlopen
 
 from harness.cases import read_cases
-from harness.data_apis import load_environment
+from harness.data_apis import connect_ms, load_environment, session_for
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,8 +57,9 @@ def request(domains: list[str]) -> list[dict]:
         "x-api-version": "2025-11-01",
     }
     payload = json.dumps({"domains": domains, "exact_match": True, "fields": ["funding"]}).encode()
-    with urlopen(Request(URL, data=payload, headers=headers, method="POST"), timeout=120) as response:
-        return json.loads(response.read())
+    response = session_for(URL).post(URL, data=payload, headers=headers, timeout=120)
+    response.raise_for_status()
+    return response.json()
 
 
 def main() -> int:
@@ -81,6 +81,7 @@ def main() -> int:
     print(json.dumps({"total": len(cases), "saved": len(cases) - len(pending), "pending": len(pending), "chunk_size": CHUNK_SIZE, "request_interval_seconds": REQUEST_INTERVAL_SECONDS}), flush=True)
     for index in range(0, len(pending), CHUNK_SIZE):
         group = pending[index:index + CHUNK_SIZE]
+        connect_before = connect_ms()
         started = time.perf_counter()
         try:
             response = request([case["company_domain"] for case in group])
@@ -102,7 +103,7 @@ def main() -> int:
                     "input": {"company_name": case["company_name"], "domain": domain},
                     "source": "live_api", "completed_at": now(),
                     "status": "ok" if company_data else "not_found",
-                    "latency_ms": round((time.perf_counter() - started) * 1000),
+                    "latency_ms": round((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
                     "normalized": {
                         "latest_stage": normalized.get("last_round_type"),
                         "latest_announced_on": normalized.get("last_fundraise_date"),
@@ -120,7 +121,8 @@ def main() -> int:
                     "input": {"company_name": case["company_name"], "domain": case["company_domain"]},
                     "source": "live_api", "completed_at": now(), "status": "error",
                     "failure_reason": f"{type(error).__name__}: {error}",
-                    "latency_ms": round((time.perf_counter() - started) * 1000), "normalized": {},
+                    "latency_ms": round((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
+                    "normalized": {},
                 })
         print(json.dumps({"batch": index // CHUNK_SIZE + 1, "of": (len(pending) + CHUNK_SIZE - 1) // CHUNK_SIZE, "saved": min(index + CHUNK_SIZE, len(pending))}), flush=True)
         if index + CHUNK_SIZE < len(pending):

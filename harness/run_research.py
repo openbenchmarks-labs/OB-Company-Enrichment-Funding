@@ -27,7 +27,7 @@ import requests
 
 from harness import llm, nimble, nimble_agents, nimble_search
 from harness.cases import parse_cases
-from harness.data_apis import load_environment, session_for
+from harness.data_apis import connect_ms, load_environment, session_for
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,7 +131,7 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
         try:
             response = session.request("POST" if payload is not None else "GET", url, data=body, headers=headers,
                                        timeout=timeout)
-        except (requests.ConnectionError, requests.Timeout) as error:
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as error:
             if attempt == attempts:
                 raise URLError(error) from error
             time.sleep(min(2 ** attempt, 60))
@@ -479,7 +479,7 @@ DEFAULT_CONCURRENCY = {
     "nimble-lite": 4, "nimble-standard": 4,
     nimble_agents.VENDOR_SLUG: nimble_agents.DEFAULT_CONCURRENCY,
 }
-# Host each provider's calls go to, so its connections are open before the first timed case.
+# Host each provider's calls go to, so its session keeps as many open connections as the run has workers.
 PROVIDER_HOSTS = {
     "exa": "https://api.exa.ai", "exa-instant": "https://api.exa.ai", "exa-agent": "https://api.exa.ai",
     "parallel": "https://api.parallel.ai",
@@ -503,6 +503,7 @@ def atomic_write(path: Path, row: dict[str, Any]) -> None:
 
 
 def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) -> dict[str, Any]:
+    connect_before = connect_ms()
     started = time.perf_counter()
     path = output_path(provider, case, raw_dir)
     prior_attempts = []
@@ -528,7 +529,7 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
             "source": "live_api",
             "completed_at": now(),
             "status": raw["status"] if provider in OWN_STATUS_PROVIDERS else "ok",
-            "latency_ms": round((time.perf_counter() - started) * 1000),
+            "latency_ms": round((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
             "normalized": normalized,
             "raw": raw,
         }
@@ -541,7 +542,7 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
             "completed_at": now(),
             "status": "error",
             "failure_reason": f"{type(error).__name__}: {error}",
-            "latency_ms": round((time.perf_counter() - started) * 1000),
+            "latency_ms": round((time.perf_counter() - started) * 1000 - (connect_ms() - connect_before)),
             "normalized": {},
         }
         if isinstance(error, (nimble_search.FundingSearchError, nimble_agents.FundingAgentError)):
