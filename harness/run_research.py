@@ -16,6 +16,7 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -104,6 +105,16 @@ def instruction(case: dict[str, str]) -> str:
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 4
 
+# Failed tries of the call running in this thread. run_one sets it and reads it back.
+ATTEMPTS: ContextVar[list[dict[str, Any]] | None] = ContextVar("attempts", default=None)
+
+
+def record_attempt(started: float, error: BaseException) -> None:
+    log = ATTEMPTS.get()
+    if log is not None:
+        log.append({"attempt": len(log) + 1, "seconds": round(time.perf_counter() - started, 3),
+                    "failure": f"{type(error).__name__}: {error}"})
+
 
 def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | None = None, timeout: int = 180, attempts: int = MAX_ATTEMPTS) -> dict[str, Any]:
     """POST/GET with backoff on rate limits and transient server errors.
@@ -124,11 +135,13 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
     body = json.dumps(payload).encode() if payload is not None else None
     for attempt in range(1, attempts + 1):
         request = Request(url, data=body, headers=headers, method="POST" if payload is not None else "GET")
+        started = time.perf_counter()
         try:
             with urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read())
         except HTTPError as error:
             if error.code not in RETRY_STATUSES or attempt == attempts:
+                record_attempt(started, error)
                 raise
             retry_after = error.headers.get("Retry-After") if error.headers else None
             try:
@@ -136,11 +149,13 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
             except ValueError:
                 delay = 2 ** attempt
             time.sleep(min(delay, 60))
+            record_attempt(started, error)
         except (URLError, TimeoutError, ConnectionError) as error:
             if attempt == attempts:
+                record_attempt(started, error)
                 raise
-            del error
             time.sleep(min(2 ** attempt, 60))
+            record_attempt(started, error)
     raise RuntimeError("unreachable")
 
 
@@ -487,6 +502,16 @@ def atomic_write(path: Path, row: dict[str, Any]) -> None:
     temp.replace(path)
 
 
+def failure_class(error: BaseException) -> str:
+    """Who caused a failed call. Our key (401, 403), our code and a reply our parser cannot read are ours; the
+    vendor's error replies, timeouts and connection failures are the vendor's."""
+    if isinstance(error, HTTPError):
+        return "ours" if error.code in {401, 403} else "vendor"
+    if isinstance(error, (KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError)):
+        return "ours"
+    return "vendor"
+
+
 def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     path = output_path(provider, case, raw_dir)
@@ -494,6 +519,8 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
     if provider in NIMBLE_PROVIDERS and path.exists():
         previous = json.loads(path.read_text())
         prior_attempts = previous.pop("prior_attempts", []) + [previous]
+    tries: list[dict[str, Any]] = []
+    token = ATTEMPTS.set(tries)
 
     def checkpoint(raw: dict[str, Any]) -> None:
         atomic_write(path, {
@@ -513,7 +540,7 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
             "source": "live_api",
             "completed_at": now(),
             "status": raw["status"] if provider in OWN_STATUS_PROVIDERS else "ok",
-            "latency_ms": round((time.perf_counter() - started) * 1000),
+            "latency_ms": round((time.perf_counter() - started - sum(t["seconds"] for t in tries)) * 1000),
             "normalized": normalized,
             "raw": raw,
         }
@@ -526,13 +553,17 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
             "completed_at": now(),
             "status": "error",
             "failure_reason": f"{type(error).__name__}: {error}",
+            "error_class": failure_class(error),
             "latency_ms": round((time.perf_counter() - started) * 1000),
             "normalized": {},
         }
         if isinstance(error, (nimble_search.FundingSearchError, nimble_agents.FundingAgentError)):
             row["raw"] = error.audit
+    ATTEMPTS.reset(token)
     if prior_attempts:
         row["prior_attempts"] = prior_attempts
+    if tries:
+        row["attempts"] = tries
     atomic_write(path, row)
     return row
 

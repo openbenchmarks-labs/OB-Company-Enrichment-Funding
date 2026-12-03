@@ -164,7 +164,10 @@ def main() -> int:
             path = args.raw_dir / provider / f"{case['company_domain']}.json"
             if not path.exists():
                 raise RuntimeError(f"{provider}: no saved cell for {case['company_domain']}")
-            rows.append(record(case, json.loads(path.read_text())))
+            run = json.loads(path.read_text())
+            if run.get("error_class") == "ours":
+                continue  # our own failure: not judged, and run_research asks the case again
+            rows.append(record(case, run))
         for index, group in enumerate(chunks(sorted(rows, key=lambda row: row["record_id"]), BATCH_SIZE), start=1):
             tasks.append((provider, group, args.output_dir / f"{provider}-{index}.json"))
     with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
