@@ -116,6 +116,8 @@ def status_for(provider: str, raw: dict[str, Any]) -> tuple[str, str | None]:
             return "error", "answer still pending"
         if response.get("status") == "not_found":
             return "not_found", response.get("message") or "no funding found"
+        if not any(key in response for key in ("latest_round", "latest_stage", "rounds")):
+            return "error", "reply has no funding fields"
     if provider == "fundable" and not ((response.get("data") or {}).get("company")):
         error = response.get("error")
         if isinstance(error, dict):
