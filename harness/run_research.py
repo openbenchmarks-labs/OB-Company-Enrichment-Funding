@@ -26,7 +26,7 @@ from urllib.request import Request, urlopen
 
 from harness import llm, nimble_agents, nimble_search
 from harness.cases import parse_cases
-from harness.data_apis import load_environment
+from harness.data_apis import failure_class, load_environment
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -501,16 +501,6 @@ def atomic_write(path: Path, row: dict[str, Any]) -> None:
     temp.write_text(json.dumps(row, indent=2) + "\n")
     temp.replace(path)
 
-
-def failure_class(error: BaseException) -> str:
-    """Who caused a failed call. Our key refused (401, 403), our account out of credit (402), our rate limit still hit
-    after the retries (429), our code and a reply our parser cannot read are ours; the vendor's other error replies,
-    timeouts and connection failures are the vendor's."""
-    if isinstance(error, HTTPError):
-        return "ours" if error.code in {401, 402, 403, 429} else "vendor"
-    if isinstance(error, (KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError)):
-        return "ours"
-    return "vendor"
 
 
 def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) -> dict[str, Any]:

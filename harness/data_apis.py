@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.error import HTTPError
 
 import requests
 from dotenv import load_dotenv
@@ -13,6 +15,25 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT_SECONDS = 45
+
+
+# HTTP replies that are our failure, not the vendor's: key refused (401, 403), our account out of credit (402), our
+# rate limit still hit after the retries (429).
+OUR_HTTP = frozenset({401, 402, 403, 429})
+
+
+def http_failure_class(status: int) -> str:
+    return "ours" if status in OUR_HTTP else "vendor"
+
+
+def failure_class(error: BaseException) -> str:
+    """Who caused a failed call: an HTTP reply by its status; our code and a reply our parser cannot read are ours;
+    timeouts and connection failures are the vendor's."""
+    if isinstance(error, HTTPError):
+        return http_failure_class(error.code)
+    if isinstance(error, (KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError)):
+        return "ours"
+    return "vendor"
 
 
 def load_environment() -> None:
