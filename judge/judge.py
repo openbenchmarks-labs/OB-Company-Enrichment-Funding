@@ -157,17 +157,28 @@ def main() -> int:
     if args.only:
         providers = [provider for provider in providers if provider in {value.strip() for value in args.only.split(",")}]
     tasks = []
+    unasked = []
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for provider in providers:
         rows = []
+        ours = 0
         for case in cases:
             path = args.raw_dir / provider / f"{case['company_domain']}.json"
             if not path.exists():
                 raise RuntimeError(f"{provider}: no saved cell for {case['company_domain']}")
             run = json.loads(path.read_text())
             if run.get("error_class") == "ours":
-                continue  # our own failure: not judged, and run_research asks the case again
+                ours += 1  # our own failure: not the vendor's answer; run_research asks the case again
+                continue
             rows.append(record(case, run))
+        # The board reads every batch file, so an earlier run's batches go first, also for a provider not judged now.
+        for old in args.output_dir.glob(f"{provider}-*.json"):
+            if old.stem.removeprefix(f"{provider}-").isdigit():
+                old.unlink()
+        if ours:
+            # Judging the rest would put this setup on the board over fewer companies than the others.
+            unasked.append(f"{provider} ({ours} of {len(cases)})")
+            continue
         for index, group in enumerate(chunks(sorted(rows, key=lambda row: row["record_id"]), BATCH_SIZE), start=1):
             tasks.append((provider, group, args.output_dir / f"{provider}-{index}.json"))
     with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
@@ -175,6 +186,9 @@ def main() -> int:
         for future in as_completed(futures):
             result = future.result()
             print(json.dumps({"provider": result["provider"], "response_id": result["response_id"], "records": len(result["records"])}), flush=True)
+    if unasked:
+        print(f"not judged, our own failures left companies unasked: {', '.join(unasked)}; run run_research again first")
+        return 1
     return 0
 
 

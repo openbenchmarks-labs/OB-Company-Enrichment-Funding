@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from harness.cases import read_cases
+from harness.data_apis import failure_class
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -191,7 +192,8 @@ def main() -> int:
                     "provider": "zoominfo", "case_slug": case["candidate_id"],
                     "input": {"company_name": case["company_name"], "domain": case["company_domain"]},
                     "source": "zoominfo_gtm_companies_enrich", "completed_at": now(),
-                    "status": "error", "failure_reason": f"{type(error).__name__}: {error}", "latency_ms": None, "normalized": {},
+                    "status": "error", "error_class": failure_class(error), "failure_reason": f"{type(error).__name__}: {error}",
+                    "latency_ms": None, "normalized": {},
                 })
         completed = min(offset + len(group), len(pending))
         print(json.dumps({"batch": batch_index, "of": requests, "completed": completed, "of_pending": len(pending)}), flush=True)
