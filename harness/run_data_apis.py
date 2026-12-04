@@ -211,10 +211,13 @@ def normalize(provider: str, raw: dict[str, Any]) -> dict[str, Any]:
                                "round_amount_m_usd": acq.get("acquisition_amount_m_usd")})
         skip = ("debt", "loan", "secondary", "grant", "accelerator", "non-equity", "fund close",
                 "superseded", "m&a", "ico")
-        equity = [row for row in rounds if not any(k in str(row.get("round_type") or "").lower() for k in skip)] or rounds
         ladder = ("pre-seed", "angel", "seed", "bridge", "series unknown", "series a", "series b", "series c",
                   "series d", "series e", "series f", "series g", "series h", "corporate round",
                   "private equity", "pre-ipo", "ipo", "post-ipo")
+        # a round outside the ladder (an M&A or debt row alone) is not a funding stage; the fallback
+        # to all rounds made it the latest stage
+        equity = [row for row in rounds if not any(k in str(row.get("round_type") or "").lower() for k in skip)]
+        equity = [row for row in equity if str(row.get("round_type") or "").strip().lower() in ladder]
         def _rank(row: dict[str, Any]) -> int:
             key = str(row.get("round_type") or "").strip().lower()
             return ladder.index(key) if key in ladder else -1
