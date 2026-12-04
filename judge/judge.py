@@ -26,7 +26,8 @@ BATCH_SIZE = 50
 # On Azure OpenAI this is the deployment name. OPENAI_JUDGE_MODEL and OPENAI_JUDGE_REASONING_EFFORT override them.
 JUDGE_MODEL = "gpt-5.6-terra"
 JUDGE_REASONING_EFFORT = "medium"
-# The model sometimes copies a record id wrong, which stopped full runs; such a batch is asked again.
+# The model sometimes copies a long record id wrong, so each record goes out under a short key ("1", "2", ...) that is
+# mapped back; a batch whose keys still come back wrong is asked again.
 JUDGE_ATTEMPTS = 3
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?=$|[T ])")
 # Amounts reach the judge as plain numbers, the key's in its own currency. A vendor string that names a currency other
@@ -134,7 +135,8 @@ def record(case: dict[str, str], run: dict[str, Any]) -> dict[str, Any]:
 
 
 def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[str, Any]:
-    expected = {row["record_id"] for row in records}
+    keys = {str(index): row["record_id"] for index, row in enumerate(records, start=1)}
+    sent = [{**row, "record_id": key} for key, row in zip(keys, records)]
     discarded = []
     for attempt in range(1, JUDGE_ATTEMPTS + 1):
         response = llm.client().responses.create(
@@ -142,14 +144,15 @@ def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[st
             reasoning={"effort": os.getenv("OPENAI_JUDGE_REASONING_EFFORT", JUDGE_REASONING_EFFORT)},
             text={"verbosity": "low", "format": {"type": "json_schema", "name": "funding_stage_judgments", "strict": True, "schema": RESULT_SCHEMA}},
             max_output_tokens=12_000,
-            input=[{"role": "developer", "content": PROMPT}, {"role": "user", "content": json.dumps({"records": records}, separators=(",", ":"))}],
+            input=[{"role": "developer", "content": PROMPT}, {"role": "user", "content": json.dumps({"records": sent}, separators=(",", ":"))}],
         )
         judgments = json.loads(response.output_text)["results"]
-        if {row["record_id"] for row in judgments} == expected and len(judgments) == len(records):
+        if {row["record_id"] for row in judgments} == set(keys) and len(judgments) == len(records):
             break
         discarded.append(response.id)
         if attempt == JUDGE_ATTEMPTS:
             raise RuntimeError(f"{provider}: response records do not exactly match request after {attempt} tries")
+    judgments = [{**row, "record_id": keys[row["record_id"]]} for row in judgments]
     result = {"provider": provider, "response_id": response.id, "records": records, "judgments": judgments}
     if discarded:
         result["discarded_response_ids"] = discarded
