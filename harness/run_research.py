@@ -503,10 +503,11 @@ def atomic_write(path: Path, row: dict[str, Any]) -> None:
 
 
 def failure_class(error: BaseException) -> str:
-    """Who caused a failed call. Our key (401, 403), our code and a reply our parser cannot read are ours; the
-    vendor's error replies, timeouts and connection failures are the vendor's."""
+    """Who caused a failed call. Our key refused (401, 403), our account out of credit (402), our rate limit still hit
+    after the retries (429), our code and a reply our parser cannot read are ours; the vendor's other error replies,
+    timeouts and connection failures are the vendor's."""
     if isinstance(error, HTTPError):
-        return "ours" if error.code in {401, 403} else "vendor"
+        return "ours" if error.code in {401, 402, 403, 429} else "vendor"
     if isinstance(error, (KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError)):
         return "ours"
     return "vendor"
