@@ -26,7 +26,7 @@ BATCH_SIZE = 50
 # On Azure OpenAI this is the deployment name. OPENAI_JUDGE_MODEL and OPENAI_JUDGE_REASONING_EFFORT override them.
 JUDGE_MODEL = "gpt-5.6-terra"
 JUDGE_REASONING_EFFORT = "medium"
-# The model sometimes copies a record id wrong (4 batches on the 27 Nov private run); such a batch is asked again.
+# The model sometimes copies a record id wrong, which stopped full runs; such a batch is asked again.
 JUDGE_ATTEMPTS = 3
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?=$|[T ])")
 # Amounts reach the judge as plain numbers, the key's in its own currency. A vendor string that names a currency other
