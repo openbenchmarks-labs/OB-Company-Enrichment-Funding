@@ -187,7 +187,7 @@ def main() -> int:
             result = future.result()
             print(json.dumps({"provider": result["provider"], "response_id": result["response_id"], "records": len(result["records"])}), flush=True)
     if unasked:
-        print(f"not judged, our own failures left companies unasked: {', '.join(unasked)}; run run_research again first")
+        print(f"not judged, our own failures left companies unasked: {', '.join(unasked)}; run that setup again first")
         return 1
     return 0
 
