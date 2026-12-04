@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -26,13 +27,29 @@ def http_failure_class(status: int) -> str:
     return "ours" if status in OUR_HTTP else "vendor"
 
 
+class OurFailure(RuntimeError):
+    """A failure on our side that is not an HTTP refusal: a missing key, or our reader model failing or answering
+    outside the schema."""
+
+
+def our_network(error: BaseException) -> bool:
+    """Our resolver or our network failed (no DNS answer, network unreachable): the request never reached the vendor."""
+    reason = getattr(error, "reason", None)  # urllib's URLError keeps the socket error here
+    text = f"{error} {reason}"
+    return isinstance(reason, socket.gaierror) or "NameResolutionError" in text or "Network is unreachable" in text
+
+
 def failure_class(error: BaseException) -> str:
-    """Who caused a failed call: an HTTP reply by its status; our code and a reply our parser cannot read are ours;
-    timeouts and connection failures are the vendor's."""
-    if isinstance(error, HTTPError):
-        return http_failure_class(error.code)
-    if isinstance(error, (KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError)):
-        return "ours"
+    """Who caused a failed call: an HTTP reply by its status; a missing key, our code, our reader model, a reply our
+    parser cannot read and our network are ours; timeouts and other connection failures are the vendor's. An error that
+    wraps another (Nimble's) is classed by the error under it."""
+    while error is not None:
+        if isinstance(error, HTTPError):
+            return http_failure_class(error.code)
+        if isinstance(error, (OurFailure, KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError)) \
+                or our_network(error):
+            return "ours"
+        error = error.__cause__
     return "vendor"
 
 

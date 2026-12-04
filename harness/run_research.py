@@ -26,7 +26,7 @@ from urllib.request import Request, urlopen
 
 from harness import llm, nimble_agents, nimble_search
 from harness.cases import parse_cases
-from harness.data_apis import failure_class, load_environment
+from harness.data_apis import OurFailure, failure_class, load_environment, our_network
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,11 +109,23 @@ MAX_ATTEMPTS = 4
 ATTEMPTS: ContextVar[list[dict[str, Any]] | None] = ContextVar("attempts", default=None)
 
 
-def record_attempt(started: float, error: BaseException) -> None:
+def record_attempt(started: float, error: BaseException, wait: float = 0.0) -> None:
+    """Keep a failed try: how long it ran, the backoff we waited after it, and why it failed."""
     log = ATTEMPTS.get()
     if log is not None:
-        log.append({"attempt": len(log) + 1, "seconds": round(time.perf_counter() - started, 3),
-                    "failure": f"{type(error).__name__}: {error}"})
+        log.append({"attempt": len(log) + 1, "seconds": round(time.perf_counter() - started, 3), "wait_seconds": wait,
+                    "http_status": getattr(error, "code", None), "failure": f"{type(error).__name__}: {error}"})
+
+
+def not_ours_to_time(tries: list[dict[str, Any]]) -> float:
+    """Seconds of a call that were not the vendor working: our backoff waits, and tries our own rate limit refused (429).
+    A try that timed out or got a 5xx stays in: the vendor was working or failing on its side."""
+    return sum(t.get("wait_seconds", 0) + (t["seconds"] if t.get("http_status") == 429 else 0) for t in tries)
+
+
+def not_sent(error: BaseException) -> bool:
+    """The request never reached the vendor: our resolver failed or the connection was refused."""
+    return our_network(error) or isinstance(getattr(error, "reason", None), ConnectionRefusedError)
 
 
 def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | None = None, timeout: int = 180, attempts: int = MAX_ATTEMPTS) -> dict[str, Any]:
@@ -125,10 +137,11 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
     eats coverage. Exa returned 429 on 20 of 47 concurrent calls, which is
     what prompted this.
 
-    Transport-level failures are retried for the same reason. A connection reset
-    or a DNS blip is our network, not a vendor answer, and one lost a cell on the
-    Exa Agent freshness run with "Connection reset by peer". HTTPError subclasses
-    URLError, so it has to be caught first or every 4xx would be retried.
+    Transport-level failures are retried for the same reason: one lost a cell on
+    the Exa Agent freshness run with "Connection reset by peer". A POST is sent
+    again only when it never left (our DNS failed, the connection was refused),
+    so a paid task is never started twice. HTTPError subclasses URLError, so it
+    has to be caught first or every 4xx would be retried.
 
     Honours Retry-After when the server sends it, otherwise exponential.
     """
@@ -148,14 +161,16 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
                 delay = float(retry_after) if retry_after else 2 ** attempt
             except ValueError:
                 delay = 2 ** attempt
+            record_attempt(started, error, min(delay, 60))
             time.sleep(min(delay, 60))
-            record_attempt(started, error)
         except (URLError, TimeoutError, ConnectionError) as error:
-            if attempt == attempts:
+            # A POST that reached the vendor and then timed out or dropped may have started paid work; sending it again
+            # could pay twice. Only a request that never left is sent again.
+            if attempt == attempts or (payload is not None and not not_sent(error)):
                 record_attempt(started, error)
                 raise
+            record_attempt(started, error, min(2 ** attempt, 60))
             time.sleep(min(2 ** attempt, 60))
-            record_attempt(started, error)
     raise RuntimeError("unreachable")
 
 
@@ -325,14 +340,20 @@ def seltz_search(case: dict[str, str], scope: str = "web") -> tuple[dict[str, An
         audit["status"] = "not_found"
         return {field: None for field in OUTPUT_SCHEMA["properties"]}, audit
     started = time.perf_counter()
-    response = llm.client(max_retries=2, timeout=nimble_search.EXTRACT_TIMEOUT).responses.create(
-        **nimble_search.build_extraction_request(case, instruction(case), hits, OUTPUT_SCHEMA))
+    try:
+        response = llm.client(max_retries=2, timeout=nimble_search.EXTRACT_TIMEOUT).responses.create(
+            **nimble_search.build_extraction_request(case, instruction(case), hits, OUTPUT_SCHEMA))
+    except Exception as exc:
+        raise OurFailure(f"our reader model: {type(exc).__name__}: {exc}") from exc
     audit["extraction"] = {"response_id": response.id, "status": response.status, "output_text": response.output_text,
                            "usage": response.usage.model_dump() if response.usage else None,
                            "latency_ms": round((time.perf_counter() - started) * 1000)}
     if response.status != "completed":
-        raise ValueError(f"Funding extraction did not complete: {response.status}")
-    value = nimble_search.validate_output(json.loads(response.output_text), OUTPUT_SCHEMA)
+        raise OurFailure(f"our reader model did not complete: {response.status}")
+    try:
+        value = nimble_search.validate_output(json.loads(response.output_text), OUTPUT_SCHEMA)
+    except ValueError as exc:
+        raise OurFailure(f"our reader model answered outside the schema: {exc}") from exc
     audit["status"] = "ok" if any(item is not None for item in value.values()) else "not_found"
     return value, audit
 
@@ -531,7 +552,7 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
             "source": "live_api",
             "completed_at": now(),
             "status": raw["status"] if provider in OWN_STATUS_PROVIDERS else "ok",
-            "latency_ms": round((time.perf_counter() - started - sum(t["seconds"] for t in tries)) * 1000),
+            "latency_ms": round((time.perf_counter() - started - not_ours_to_time(tries)) * 1000),
             "normalized": normalized,
             "raw": raw,
         }
@@ -573,8 +594,9 @@ def should_run(provider: str, case: dict[str, str], raw_dir: Path, no_resume: bo
             or (saved.get("raw") or {}).get("contract") != expected
             or (saved.get("raw") or {}).get("contract_sha256") != nimble_search.contract_hash(expected)):
         raise RuntimeError(f"Saved Nimble identity/configuration differs in {path}; use a new --raw-dir")
-    # A saved failure may include a billed search, extraction, or agent. Retry explicitly.
-    return saved.get("status") in retry_statuses
+    # A saved failure may include a billed search, extraction, or agent. Retry explicitly, except our own failure: the
+    # judge will not grade this setup until it is asked again.
+    return saved.get("status") in retry_statuses or saved.get("error_class") == "ours"
 
 
 def main() -> int:

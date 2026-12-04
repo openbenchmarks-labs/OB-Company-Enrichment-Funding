@@ -31,6 +31,15 @@ def main() -> int:
             seen.add(key)
             totals[provider]["eligible"] += 1
             totals[provider]["correct"] += 1 if judgment["correct"] else 0
+    # Every setup must be judged on the same companies; a judge run that stopped part way, or a setup left out for our
+    # own failures, would otherwise rank on fewer companies.
+    ids = defaultdict(set)
+    for provider, record_id in seen:
+        ids[provider].add(record_id)
+    every = set().union(*ids.values()) if ids else set()
+    short = {provider: len(every - got) for provider, got in ids.items() if got != every}
+    if short:
+        raise RuntimeError(f"setups judged on fewer companies than the others (missing count): {short}")
     board = sorted(
         ({"provider": provider, "eligible_stage_cases": value["eligible"], "correct_stage_count": value["correct"],
           "stage_correct_yield_pct": round(100 * value["correct"] / value["eligible"], 2)}
