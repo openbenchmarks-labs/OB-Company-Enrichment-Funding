@@ -142,7 +142,12 @@ def latest_round(rounds: Any, *, date_key: str, stage_key: str, amount_key: str)
 def normalize(provider: str, raw: dict[str, Any]) -> dict[str, Any]:
     response = body(raw)
     if provider == "fiber":
-        item = ((response.get("output") or {}).get("data") or [{}])[0]
+        # Fiber can return the same company twice, and an empty duplicate profile may come first: take the first
+        # profile that carries funding.
+        matches = [row for row in (response.get("output") or {}).get("data") or [] if isinstance(row, dict)]
+        funded = [row for row in matches if row.get("full_funding_rounds") or row.get("funding_rounds")
+                  or row.get("latest_funding_consensus") or row.get("funding_stage")]
+        item = funded[0] if funded else (matches[0] if matches else {})
         rounds = item.get("full_funding_rounds") or item.get("funding_rounds") or []
         result = latest_round(rounds, date_key="round_date", stage_key="round_type", amount_key="round_raised_usd")
         if not result["latest_stage"]:
@@ -152,7 +157,9 @@ def normalize(provider: str, raw: dict[str, Any]) -> dict[str, Any]:
     if provider == "predictleads":
         records = [row.get("attributes") or {} for row in response.get("data") or [] if isinstance(row, dict)]
         records.sort(key=lambda row: str(row.get("effective_date") or row.get("found_at") or ""), reverse=True)
-        record = records[0] if records else {}
+        # A later re-report of a round can carry no financing type; the newest event that names one is the round.
+        typed = [row for row in records if row.get("financing_type_normalized") or row.get("financing_type")]
+        record = typed[0] if typed else (records[0] if records else {})
         return {"latest_stage": record.get("financing_type_normalized") or record.get("financing_type"), "latest_date": record.get("effective_date"), "latest_date_observed_at": record.get("found_at"), "latest_amount": record.get("amount_normalized") or record.get("amount"), "total_raised": None, "round_count": len(records)}
     if provider == "apollo":
         item = response.get("organization") or {}
