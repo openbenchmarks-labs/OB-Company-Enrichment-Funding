@@ -226,6 +226,7 @@ def record(case: dict[str, str], provider: str, raw: dict[str, Any], *, source: 
         "failure_reason": reason,
         "error_class": None if status in ("ok", "not_found") else http_failure_class(code) if isinstance(code, int) else "vendor",
         "latency_ms": total_latency_ms(raw),
+        "connection_setup_excluded": leaf(raw).get("connection_setup_excluded", False),
         "normalized": normalize(provider, raw) if status == "ok" else {},
         "funding_related_paths": funding_paths(body(raw))[:100],
         "raw": raw,
