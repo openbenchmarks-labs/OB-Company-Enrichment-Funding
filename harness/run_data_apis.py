@@ -305,6 +305,7 @@ def main() -> int:
     parser.add_argument("--retry-status", help="explicit statuses to retry, e.g. rate_limited,server_error")
     parser.add_argument("--retry-dns-errors", action="store_true", help="retry only saved NameResolutionError/network-unreachable cells; preserves prior attempt records")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--refresh-normalized", action="store_true", help="re-read every saved successful reply with the current adapters; makes no API calls")
     args = parser.parse_args()
     load_environment()
     selected = {value.strip() for value in args.only.split(",")} if args.only else set(PROVIDERS)
@@ -315,6 +316,23 @@ def main() -> int:
     global RAW_OVERRIDE
     RAW_OVERRIDE = args.raw_dir
     cases = load_cases(args.input, args.expect_cases)
+    if args.refresh_normalized:
+        for provider in sorted(selected):
+            changed = 0
+            for case in cases:
+                path = cell_path(provider, case["company_domain"])
+                if not path.exists():
+                    continue
+                saved = json.loads(path.read_text())
+                if saved.get("status") != "ok":
+                    continue
+                normalized = normalize(provider, saved["raw"])
+                if normalized != saved.get("normalized"):
+                    saved["normalized"] = normalized
+                    atomic_json(path, saved)
+                    changed += 1
+            print(provider, json.dumps({"refreshed": changed, "network_calls": 0}))
+        return 0
     with ThreadPoolExecutor(max_workers=len(selected)) as pool:
         futures = {pool.submit(run_provider, provider, cases, retry_statuses, args.retry_dns_errors, args.dry_run): provider for provider in selected}
         for future in as_completed(futures):
