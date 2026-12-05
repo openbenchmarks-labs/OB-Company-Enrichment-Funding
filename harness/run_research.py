@@ -170,8 +170,8 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
                     raise HTTPError(url, response.status_code, response.reason, response.headers, io.BytesIO(content))
                 return response.json()
         except HTTPError as error:
-            # A 429 refuses work. Do not replay a paid POST after a 5xx that may follow accepted work.
-            delivery_unknown = payload is not None and error.code >= 500
+            # A redirect or 5xx can follow accepted work; do not replay it on resume.
+            delivery_unknown = payload is not None and (300 <= error.code < 400 or error.code >= 500)
             if error.code not in RETRY_STATUSES or attempt == attempts or delivery_unknown:
                 record_attempt(started, before, error, delivery_unknown=delivery_unknown)
                 raise
@@ -188,9 +188,9 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
                 raise URLError(error) from error
             delay = 2 ** attempt
             failure = error
-        except requests.exceptions.JSONDecodeError as error:
+        except (requests.exceptions.JSONDecodeError, requests.exceptions.ContentDecodingError) as error:
             record_attempt(started, before, error, delivery_unknown=payload is not None)
-            raise
+            raise OurFailure("could not decode vendor reply") from error
         record_attempt(started, before, failure, min(delay, 60))
         time.sleep(min(delay, 60))
     raise RuntimeError("unreachable")
@@ -553,7 +553,7 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
     started = time.perf_counter()
     path = output_path(provider, case, raw_dir)
     prior_attempts = []
-    if provider in NIMBLE_PROVIDERS and path.exists():
+    if path.exists():
         previous = json.loads(path.read_text())
         prior_attempts = previous.pop("prior_attempts", []) + [previous]
     tries: list[dict[str, Any]] = []
@@ -645,7 +645,8 @@ def main() -> int:
                         help="Fail unless the cohort has exactly this many rows. Omit to accept any non-empty cohort.")
     parser.add_argument("--concurrency", type=int, default=None)
     parser.add_argument("--limit", type=int, help="Run only the first N cases (for a smoke test).")
-    parser.add_argument("--no-resume", action="store_true", help="Re-run even saved successful cases.")
+    parser.add_argument("--no-resume", action="store_true",
+                        help="Re-run all selected cases, even those already billed. To retry one uncertain request, pass an input containing only that company.")
     parser.add_argument("--retry-status", default="", help="Explicitly retry saved Nimble statuses, e.g. error,not_found,in_progress.")
     parser.add_argument("--dry-run", action="store_true", help="Show pending cases and configuration without calls or file writes.")
     args = parser.parse_args()
