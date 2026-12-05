@@ -9,10 +9,10 @@ import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 from harness.cases import read_cases
-from harness.data_apis import failure_class, load_environment
+from harness.data_apis import connect_seconds, failure_class, load_environment, vendor_session
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,8 +58,10 @@ def request(domains: list[str]) -> list[dict]:
         "x-api-version": "2025-11-01",
     }
     payload = json.dumps({"domains": domains, "exact_match": True, "fields": ["funding"]}).encode()
-    with urlopen(Request(URL, data=payload, headers=headers, method="POST"), timeout=120) as response:
-        return json.loads(response.read())
+    with vendor_session().post(URL, data=payload, headers=headers, timeout=120, allow_redirects=False, stream=True) as response:
+        if not 200 <= response.status_code < 300:
+            raise HTTPError(URL, response.status_code, response.reason, response.headers, None)
+        return response.json()
 
 
 def main() -> int:
@@ -81,12 +83,15 @@ def main() -> int:
     print(json.dumps({"total": len(cases), "saved": len(cases) - len(pending), "pending": len(pending), "chunk_size": CHUNK_SIZE, "request_interval_seconds": REQUEST_INTERVAL_SECONDS}), flush=True)
     for index in range(0, len(pending), CHUNK_SIZE):
         group = pending[index:index + CHUNK_SIZE]
+        before = connect_seconds()
         started = time.perf_counter()
         try:
             response = request([case["company_domain"] for case in group])
+            latency_ms = round((time.perf_counter() - started - (connect_seconds() - before)) * 1000)
             # Save the complete paid response before parsing any individual row.
             # This makes a parser failure recoverable without another API call.
-            write(batch_raw / f"{index // CHUNK_SIZE + 1:02d}-{now().replace(':', '-')}.json", {
+            batch_file = f"{index // CHUNK_SIZE + 1:02d}-{now().replace(':', '-')}.json"
+            write(batch_raw / batch_file, {
                 "requested_domains": [case["company_domain"] for case in group],
                 "completed_at": now(), "response": response,
             })
@@ -102,7 +107,9 @@ def main() -> int:
                     "input": {"company_name": case["company_name"], "domain": domain},
                     "source": "live_api", "completed_at": now(),
                     "status": "ok" if company_data else "not_found",
-                    "latency_ms": round((time.perf_counter() - started) * 1000),
+                    "latency_ms": latency_ms,
+                    "connection_setup_excluded": True,
+                    "batch_response_file": batch_file,
                     "normalized": {
                         "latest_stage": normalized.get("last_round_type"),
                         "latest_announced_on": normalized.get("last_fundraise_date"),

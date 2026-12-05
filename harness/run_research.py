@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import time
@@ -22,11 +23,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+
+import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from harness import llm, nimble_agents, nimble_search
 from harness.cases import parse_cases
-from harness.data_apis import OurFailure, failure_class, load_environment, our_network
+from harness.data_apis import OurFailure, connect_seconds, failure_class, load_environment, vendor_session
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,23 +112,29 @@ MAX_ATTEMPTS = 4
 ATTEMPTS: ContextVar[list[dict[str, Any]] | None] = ContextVar("attempts", default=None)
 
 
-def record_attempt(started: float, error: BaseException, wait: float = 0.0) -> None:
+def record_attempt(started: float, before: float, error: BaseException, wait: float = 0.0, *, delivery_unknown: bool = False) -> None:
     """Keep a failed try: how long it ran, the backoff we waited after it, and why it failed."""
     log = ATTEMPTS.get()
     if log is not None:
-        log.append({"attempt": len(log) + 1, "seconds": round(time.perf_counter() - started, 3), "wait_seconds": wait,
+        elapsed = time.perf_counter() - started
+        log.append({"attempt": len(log) + 1, "seconds": round(elapsed, 3), "wait_seconds": wait,
+                    "seconds_after_connect": elapsed - (connect_seconds() - before),
                     "http_status": getattr(error, "code", None), "failure": f"{type(error).__name__}: {error}"})
+        if delivery_unknown:
+            log[-1]["delivery_unknown"] = True
 
 
 def not_ours_to_time(tries: list[dict[str, Any]]) -> float:
     """Seconds of a call that were not the vendor working: our backoff waits, and tries our own rate limit refused (429).
     A try that timed out or got a 5xx stays in: the vendor was working or failing on its side."""
-    return sum(t.get("wait_seconds", 0) + (t["seconds"] if t.get("http_status") == 429 else 0) for t in tries)
+    return sum(t["wait_seconds"] + (t["seconds_after_connect"] if t["http_status"] == 429 else 0) for t in tries)
 
 
-def not_sent(error: BaseException) -> bool:
-    """The request never reached the vendor: our resolver failed or the connection was refused."""
-    return our_network(error) or isinstance(getattr(error, "reason", None), ConnectionRefusedError)
+def not_sent(error: requests.RequestException) -> bool:
+    reason = error.args[0] if error.args else None
+    return isinstance(error, requests.ConnectTimeout) or (
+        isinstance(reason, MaxRetryError) and isinstance(reason.reason, NewConnectionError)
+    )
 
 
 def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | None = None, timeout: int = 180, attempts: int = MAX_ATTEMPTS) -> dict[str, Any]:
@@ -138,39 +147,52 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
     what prompted this.
 
     Transport-level failures are retried for the same reason: one lost a cell on
-    the Exa Agent freshness run with "Connection reset by peer". A POST is sent
-    again only when it never left (our DNS failed, the connection was refused),
-    so a paid task is never started twice. HTTPError subclasses URLError, so it
-    has to be caught first or every 4xx would be retried.
+    the Exa Agent freshness run with "Connection reset by peer". A paid POST
+    is repeated only after a connection failure before sending or a 429 refusal.
 
     Honours Retry-After when the server sends it, otherwise exponential.
     """
     body = json.dumps(payload).encode() if payload is not None else None
+    session = vendor_session()
     for attempt in range(1, attempts + 1):
-        request = Request(url, data=body, headers=headers, method="POST" if payload is not None else "GET")
+        before = connect_seconds()
         started = time.perf_counter()
         try:
-            with urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read())
+            with session.request(
+                "POST" if payload is not None else "GET", url, data=body, headers=headers,
+                timeout=timeout, allow_redirects=payload is None, stream=True,
+            ) as response:
+                if response.status_code >= 300:
+                    try:
+                        content = response.content
+                    except requests.RequestException:
+                        content = b""
+                    raise HTTPError(url, response.status_code, response.reason, response.headers, io.BytesIO(content))
+                return response.json()
         except HTTPError as error:
-            if error.code not in RETRY_STATUSES or attempt == attempts:
-                record_attempt(started, error)
+            # A 429 refuses work. Do not replay a paid POST after a 5xx that may follow accepted work.
+            delivery_unknown = payload is not None and error.code >= 500
+            if error.code not in RETRY_STATUSES or attempt == attempts or delivery_unknown:
+                record_attempt(started, before, error, delivery_unknown=delivery_unknown)
                 raise
-            retry_after = error.headers.get("Retry-After") if error.headers else None
+            retry_after = error.headers.get("Retry-After")
             try:
                 delay = float(retry_after) if retry_after else 2 ** attempt
             except ValueError:
                 delay = 2 ** attempt
-            record_attempt(started, error, min(delay, 60))
-            time.sleep(min(delay, 60))
-        except (URLError, TimeoutError, ConnectionError) as error:
-            # A POST that reached the vendor and then timed out or dropped may have started paid work; sending it again
-            # could pay twice. Only a request that never left is sent again.
-            if attempt == attempts or (payload is not None and not not_sent(error)):
-                record_attempt(started, error)
-                raise
-            record_attempt(started, error, min(2 ** attempt, 60))
-            time.sleep(min(2 ** attempt, 60))
+            failure = error
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as error:
+            delivery_unknown = payload is not None and not not_sent(error)
+            if attempt == attempts or delivery_unknown:
+                record_attempt(started, before, error, delivery_unknown=delivery_unknown)
+                raise URLError(error) from error
+            delay = 2 ** attempt
+            failure = error
+        except requests.exceptions.JSONDecodeError as error:
+            record_attempt(started, before, error, delivery_unknown=payload is not None)
+            raise
+        record_attempt(started, before, failure, min(delay, 60))
+        time.sleep(min(delay, 60))
     raise RuntimeError("unreachable")
 
 
@@ -325,11 +347,13 @@ def seltz_search(case: dict[str, str], scope: str = "web") -> tuple[dict[str, An
     event from those results only. Seltz documents carry no title, so the evidence is url, content and published date."""
     headers = {"x-api-key": os.environ["SELTZ_API_KEY"], "Content-Type": "application/json"}
     request_body = {"query": instruction(case), "scope": scope, "max_results": nimble_search.MAX_RESULTS}
+    before = connect_seconds()
     started = time.perf_counter()
     body = request_json("https://api.seltz.ai/v1/search", headers, request_body)
     audit: dict[str, Any] = {"request": {"url": "https://api.seltz.ai/v1/search", "body": request_body},
                              "raw_response": body, "scope": scope,
-                             "search_latency_ms": round((time.perf_counter() - started) * 1000),
+                             "search_latency_ms": round((time.perf_counter() - started - (connect_seconds() - before)
+                                                         - not_ours_to_time(ATTEMPTS.get() or [])) * 1000),
                              "model": nimble_search.EXTRACT_MODEL, "reasoning_effort": nimble_search.REASONING_EFFORT}
     hits = [{"url": d["url"], "published_date": d.get("published_date"),
              "snippet": d.get("content") or "\n".join(
@@ -525,6 +549,7 @@ def atomic_write(path: Path, row: dict[str, Any]) -> None:
 
 
 def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) -> dict[str, Any]:
+    before = connect_seconds()
     started = time.perf_counter()
     path = output_path(provider, case, raw_dir)
     prior_attempts = []
@@ -552,7 +577,9 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
             "source": "live_api",
             "completed_at": now(),
             "status": raw["status"] if provider in OWN_STATUS_PROVIDERS else "ok",
-            "latency_ms": round((time.perf_counter() - started - not_ours_to_time(tries)) * 1000),
+            "latency_ms": round((time.perf_counter() - started - (connect_seconds() - before)
+                                 - not_ours_to_time(tries)) * 1000),
+            "connection_setup_excluded": True,
             "normalized": normalized,
             "raw": raw,
         }
@@ -576,6 +603,8 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
         row["prior_attempts"] = prior_attempts
     if tries:
         row["attempts"] = tries
+        if any(attempt.get("delivery_unknown") for attempt in tries):
+            row["delivery_unknown"] = True
     atomic_write(path, row)
     return row
 
@@ -585,6 +614,8 @@ def should_run(provider: str, case: dict[str, str], raw_dir: Path, no_resume: bo
     if no_resume or not path.exists():
         return True
     saved = json.loads(path.read_text())
+    if saved.get("delivery_unknown"):
+        return False
     if provider not in NIMBLE_PROVIDERS:
         return saved.get("status") != "ok"
     expected = nimble_contract(provider, case)

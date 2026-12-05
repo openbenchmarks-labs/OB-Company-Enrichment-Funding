@@ -5,17 +5,76 @@ from __future__ import annotations
 import json
 import os
 import socket
+import threading
 import time
+from http.cookiejar import DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError
 
 import requests
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT_SECONDS = 45
+
+_transport = threading.local()
+
+
+def connect_seconds() -> float:
+    return getattr(_transport, "connect_seconds", 0.0)
+
+
+class _TimeConnect:
+    def connect(self) -> None:
+        start = time.perf_counter()
+        try:
+            super().connect()
+        finally:
+            _transport.connect_seconds = connect_seconds() + (time.perf_counter() - start)
+
+
+class _HTTPConnection(_TimeConnect, HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_TimeConnect, HTTPSConnection):
+    pass
+
+
+class _HTTPPool(HTTPConnectionPool):
+    ConnectionCls = _HTTPConnection
+
+
+class _HTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _HTTPSConnection
+
+
+class _TimedAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {"http": _HTTPPool, "https": _HTTPSPool}
+
+    def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
+        manager = super().proxy_manager_for(proxy, **kwargs)
+        manager.pool_classes_by_scheme = self.poolmanager.pool_classes_by_scheme
+        return manager
+
+
+def vendor_session() -> requests.Session:
+    session = getattr(_transport, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
+        adapter = _TimedAdapter(max_retries=0)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        _transport.session = session
+    return session
 
 
 # HTTP replies that are our failure, not the vendor's: key refused (401, 403), our account out of credit (402), our
@@ -46,6 +105,8 @@ def failure_class(error: BaseException) -> str:
     while error is not None:
         if isinstance(error, HTTPError):
             return http_failure_class(error.code)
+        if isinstance(error, requests.HTTPError) and error.response is not None:
+            return http_failure_class(error.response.status_code)
         if isinstance(error, (OurFailure, KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError)) \
                 or our_network(error):
             return "ours"
@@ -65,12 +126,22 @@ def response_body(response: requests.Response) -> Any:
 
 
 def request(method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+    before = connect_seconds()
     started = time.perf_counter()
-    response = requests.request(method, url, timeout=TIMEOUT_SECONDS, **kwargs)
-    body = response_body(response)
+    with vendor_session().request(
+        method, url, timeout=TIMEOUT_SECONDS, stream=True, allow_redirects=method != "POST", **kwargs,
+    ) as response:
+        try:
+            body = response_body(response)
+        except requests.RequestException:
+            if response.status_code < 300:
+                raise
+            body = None
+        elapsed = time.perf_counter() - started - (connect_seconds() - before)
     return {
         "http_status": response.status_code,
-        "latency_ms": round((time.perf_counter() - started) * 1000),
+        "latency_ms": round(elapsed * 1000),
+        "connection_setup_excluded": True,
         "response": body,
         "rate_limit": {
             key.lower(): value
