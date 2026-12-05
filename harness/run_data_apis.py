@@ -142,7 +142,12 @@ def latest_round(rounds: Any, *, date_key: str, stage_key: str, amount_key: str)
 def normalize(provider: str, raw: dict[str, Any]) -> dict[str, Any]:
     response = body(raw)
     if provider == "fiber":
-        item = ((response.get("output") or {}).get("data") or [{}])[0]
+        # Fiber can return the same company twice, and an empty duplicate profile may come first: take the first
+        # profile that carries funding.
+        matches = [row for row in (response.get("output") or {}).get("data") or [] if isinstance(row, dict)]
+        funded = [row for row in matches if row.get("full_funding_rounds") or row.get("funding_rounds")
+                  or row.get("latest_funding_consensus") or row.get("funding_stage")]
+        item = funded[0] if funded else (matches[0] if matches else {})
         rounds = item.get("full_funding_rounds") or item.get("funding_rounds") or []
         result = latest_round(rounds, date_key="round_date", stage_key="round_type", amount_key="round_raised_usd")
         if not result["latest_stage"]:
@@ -152,7 +157,9 @@ def normalize(provider: str, raw: dict[str, Any]) -> dict[str, Any]:
     if provider == "predictleads":
         records = [row.get("attributes") or {} for row in response.get("data") or [] if isinstance(row, dict)]
         records.sort(key=lambda row: str(row.get("effective_date") or row.get("found_at") or ""), reverse=True)
-        record = records[0] if records else {}
+        # A later re-report of a round can carry no financing type; the newest event that names one is the round.
+        typed = [row for row in records if row.get("financing_type_normalized") or row.get("financing_type")]
+        record = typed[0] if typed else (records[0] if records else {})
         return {"latest_stage": record.get("financing_type_normalized") or record.get("financing_type"), "latest_date": record.get("effective_date"), "latest_date_observed_at": record.get("found_at"), "latest_amount": record.get("amount_normalized") or record.get("amount"), "total_raised": None, "round_count": len(records)}
     if provider == "apollo":
         item = response.get("organization") or {}
@@ -298,6 +305,7 @@ def main() -> int:
     parser.add_argument("--retry-status", help="explicit statuses to retry, e.g. rate_limited,server_error")
     parser.add_argument("--retry-dns-errors", action="store_true", help="retry only saved NameResolutionError/network-unreachable cells; preserves prior attempt records")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--refresh-normalized", action="store_true", help="re-read every saved successful reply with the current adapters; makes no API calls")
     args = parser.parse_args()
     load_environment()
     selected = {value.strip() for value in args.only.split(",")} if args.only else set(PROVIDERS)
@@ -308,6 +316,23 @@ def main() -> int:
     global RAW_OVERRIDE
     RAW_OVERRIDE = args.raw_dir
     cases = load_cases(args.input, args.expect_cases)
+    if args.refresh_normalized:
+        for provider in sorted(selected):
+            changed = 0
+            for case in cases:
+                path = cell_path(provider, case["company_domain"])
+                if not path.exists():
+                    continue
+                saved = json.loads(path.read_text())
+                if saved.get("status") != "ok":
+                    continue
+                normalized = normalize(provider, saved["raw"])
+                if normalized != saved.get("normalized"):
+                    saved["normalized"] = normalized
+                    atomic_json(path, saved)
+                    changed += 1
+            print(provider, json.dumps({"refreshed": changed, "network_calls": 0}))
+        return 0
     with ThreadPoolExecutor(max_workers=len(selected)) as pool:
         futures = {pool.submit(run_provider, provider, cases, retry_statuses, args.retry_dns_errors, args.dry_run): provider for provider in selected}
         for future in as_completed(futures):
