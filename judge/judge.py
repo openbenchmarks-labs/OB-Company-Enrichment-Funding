@@ -177,6 +177,7 @@ def main() -> int:
         providers = [provider for provider in providers if provider in {value.strip() for value in args.only.split(",")}]
     tasks = []
     unasked = []
+    uncertain = []
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for provider in providers:
         rows = []
@@ -188,6 +189,8 @@ def main() -> int:
             run = json.loads(path.read_text())
             if run.get("error_class") == "ours":
                 ours += 1  # our own failure: not the vendor's answer; run_research asks the case again
+                if run.get("delivery_unknown"):
+                    uncertain.append(f"{provider}/{case['company_domain']}")
                 continue
             rows.append(record(case, run))
         # The board reads every batch file, so an earlier run's batches go first, also for a provider not judged now.
@@ -207,6 +210,8 @@ def main() -> int:
             print(json.dumps({"provider": result["provider"], "response_id": result["response_id"], "records": len(result["records"])}), flush=True)
     if unasked:
         print(f"not judged, our own failures left companies unasked: {', '.join(unasked)}; run that setup again first")
+        if uncertain:
+            print(f"not replayed automatically: {', '.join(uncertain)}; after checking whether a call should be sent again, pass an input with only that company and --no-resume")
         return 1
     return 0
 

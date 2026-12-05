@@ -48,6 +48,21 @@ Calls below are billed by each provider. `--dry-run` shows the plan and calls no
 .venv/bin/python -m judge.board
 ```
 
+### Latency
+
+Run one setup at a time; use `--concurrency 1` for research APIs. HTTP workers
+reuse connections and exclude measured connection setup from timing. Crustdata
+time is per API batch, not per company.
+
+Run `python -m harness.latency runs/raw` to summarize successful saved replies
+without calling providers or changing scores. For Nimble Search and Seltz Search
+Web, use the saved search time, not the time our reader took to extract an
+answer. For Exa Agent, Parallel Task, and Nimble Agents, use the vendor's
+timestamps from job creation to completion, not our polling time. The report
+keeps these measurements distinct from harness times. Firecrawl and ZoomInfo
+do not have a vendor clock in the saved replies; their harness times are not
+vendor-only. Older HTTP timings still include connection setup.
+
 ## Related benchmarks
 
 - [OB-Company-Enrichment-Firmographics](https://github.com/openbenchmarks-labs/OB-Company-Enrichment-Firmographics): firmographic enrichment

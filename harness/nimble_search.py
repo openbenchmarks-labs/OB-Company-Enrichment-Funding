@@ -11,7 +11,7 @@ from datetime import date
 from typing import Any, Callable
 
 from harness import llm, nimble
-from harness.data_apis import OurFailure
+from harness.data_apis import OurFailure, connect_seconds
 
 
 PROVIDERS = {"nimble-lite": "lite", "nimble-standard": "standard"}
@@ -130,13 +130,15 @@ def run(
             raise OurFailure(f"{', '.join(missing)} is required")
         if checkpoint:
             checkpoint(audit)
+        before = connect_seconds()
         started = time.perf_counter()
         body = search(
             nimble.SEARCH_URL,
             {"Authorization": f"Bearer {os.environ['NIMBLE_API_KEY']}", "Content-Type": "application/json"},
             request_contract["request"]["body"], timeout=SEARCH_TIMEOUT,
         )
-        audit.update(raw_response=body, search_latency_ms=round((time.perf_counter() - started) * 1000))
+        audit.update(raw_response=body,
+                     search_latency_ms=round((time.perf_counter() - started - (connect_seconds() - before)) * 1000))
         if checkpoint:
             checkpoint(audit)
         if not isinstance(body, dict) or not isinstance(body.get("results"), list):
