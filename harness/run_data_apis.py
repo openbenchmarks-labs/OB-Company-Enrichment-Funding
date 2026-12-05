@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from harness.cases import read_cases
-from harness.data_apis import PROVIDERS, funding_paths, load_environment
+from harness.data_apis import PROVIDERS, failure_class, funding_paths, http_failure_class, load_environment
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -208,6 +208,7 @@ def total_latency_ms(raw: dict[str, Any]) -> int | None:
 
 def record(case: dict[str, str], provider: str, raw: dict[str, Any], *, source: str) -> dict[str, Any]:
     status, reason = status_for(provider, raw)
+    code = leaf(raw).get("http_status")
     return {
         "provider": provider,
         "case_slug": case["candidate_id"],
@@ -216,6 +217,7 @@ def record(case: dict[str, str], provider: str, raw: dict[str, Any], *, source: 
         "completed_at": now_iso(),
         "status": status,
         "failure_reason": reason,
+        "error_class": None if status in ("ok", "not_found") else http_failure_class(code) if isinstance(code, int) else "vendor",
         "latency_ms": total_latency_ms(raw),
         "normalized": normalize(provider, raw) if status == "ok" else {},
         "funding_related_paths": funding_paths(body(raw))[:100],
@@ -228,6 +230,8 @@ def retryable(path: Path, retry_statuses: set[str], retry_dns_errors: bool) -> b
         return True
     try:
         existing = json.loads(path.read_text())
+        if existing.get("error_class") == "ours":
+            return True  # our own failure is never final: the next run asks again
         if retry_dns_errors and existing.get("status") == "error":
             reason = str(existing.get("failure_reason") or "")
             return "NameResolutionError" in reason or "Network is unreachable" in reason
@@ -259,7 +263,7 @@ def run_provider(provider: str, cases: list[dict[str, str]], retry_statuses: set
             raw = call(case["company_domain"])
             row = record(case, provider, raw, source="live_api")
         except Exception as exc:
-            row = {"provider": provider, "case_slug": case["candidate_id"], "input": {"company_name": case["company_name"], "domain": case["company_domain"]}, "source": "live_api", "completed_at": now_iso(), "status": "error", "failure_reason": f"{type(exc).__name__}: {exc}", "latency_ms": None, "normalized": {}, "funding_related_paths": [], "raw": None}
+            row = {"provider": provider, "case_slug": case["candidate_id"], "input": {"company_name": case["company_name"], "domain": case["company_domain"]}, "source": "live_api", "completed_at": now_iso(), "status": "error", "failure_reason": f"{type(exc).__name__}: {exc}", "error_class": failure_class(exc), "latency_ms": None, "normalized": {}, "funding_related_paths": [], "raw": None}
         if path.exists():
             previous = json.loads(path.read_text())
             row["prior_attempts"] = [*previous.get("prior_attempts", []), previous]

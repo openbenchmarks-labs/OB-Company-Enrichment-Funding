@@ -26,7 +26,12 @@ BATCH_SIZE = 50
 # On Azure OpenAI this is the deployment name. OPENAI_JUDGE_MODEL and OPENAI_JUDGE_REASONING_EFFORT override them.
 JUDGE_MODEL = "gpt-5.6-terra"
 JUDGE_REASONING_EFFORT = "medium"
-# The answer key is in US dollars, so only a dollar sign or USD is read; any other currency stays None.
+# The model sometimes copies a long record id wrong, so each record goes out under a short key ("1", "2", ...) that is
+# mapped back; a batch whose keys still come back wrong is asked again.
+JUDGE_ATTEMPTS = 3
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?=$|[T ])")
+# Amounts reach the judge as plain numbers, the key's in its own currency. A vendor string that names a currency other
+# than a dollar sign or USD is not read and stays None.
 _AMOUNT = re.compile(r"^\s*(?:USD\s*|\$)?\s*([0-9]+(?:\.[0-9]+)?)\s*([KMB])?\s*(?:USD)?\s*$", re.IGNORECASE)
 _THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}\b)")
 _SCALE = {"K": 1e3, "M": 1e6, "B": 1e9}
@@ -95,8 +100,8 @@ def chunks(values: list[Any], size: int) -> list[list[Any]]:
 
 
 def usd_amount(value: Any) -> int | float | None:
-    """A positive US-dollar amount as a number. Strings such as "5000000", "9M", "$4.35M" or "9000000 USD" are converted;
-    anything else, including another currency, becomes None."""
+    """A positive amount as a number. Numbers and strings such as "5000000", "9M", "$4.35M" or "9000000 USD" are
+    converted; a string naming another currency, or anything else, becomes None."""
     if value is None or isinstance(value, bool):
         return None
     match = _AMOUNT.match(_THOUSANDS.sub("", str(value)))
@@ -106,6 +111,12 @@ def usd_amount(value: Any) -> int | float | None:
     if number != number or number <= 0:
         return None
     return int(number) if number.is_integer() else number
+
+
+def day(value: Any) -> Any:
+    """An ISO date with a time part ("2026-08-24T00:00:00") cut to the day, so rule 7 compares days, as the key does."""
+    match = _DAY.match(str(value).strip()) if value else None
+    return match.group(0) if match else value
 
 
 def record(case: dict[str, str], run: dict[str, Any]) -> dict[str, Any]:
@@ -119,24 +130,32 @@ def record(case: dict[str, str], run: dict[str, Any]) -> dict[str, Any]:
             "latest_amount": case["answer_amount"] or None,
             "latest_announced_on": case["answer_announced_on"] or None,
         },
-        "vendor": {"run_status": run.get("status"), "latest_stage": vendor.get("latest_stage"), "latest_amount": usd_amount(vendor.get("latest_amount")), "latest_announced_on": vendor.get("latest_announced_on") or vendor.get("latest_date")},
+        "vendor": {"run_status": run.get("status"), "latest_stage": vendor.get("latest_stage"), "latest_amount": usd_amount(vendor.get("latest_amount")), "latest_announced_on": day(vendor.get("latest_announced_on") or vendor.get("latest_date"))},
     }
 
 
 def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[str, Any]:
-    response = llm.client().responses.create(
-        model=os.getenv("OPENAI_JUDGE_MODEL", JUDGE_MODEL),
-        reasoning={"effort": os.getenv("OPENAI_JUDGE_REASONING_EFFORT", JUDGE_REASONING_EFFORT)},
-        text={"verbosity": "low", "format": {"type": "json_schema", "name": "funding_stage_judgments", "strict": True, "schema": RESULT_SCHEMA}},
-        max_output_tokens=12_000,
-        input=[{"role": "developer", "content": PROMPT}, {"role": "user", "content": json.dumps({"records": records}, separators=(",", ":"))}],
-    )
-    payload = json.loads(response.output_text)
-    judgments = payload["results"]
-    expected = {row["record_id"] for row in records}
-    if {row["record_id"] for row in judgments} != expected or len(judgments) != len(records):
-        raise RuntimeError(f"{provider}: response records do not exactly match request")
+    keys = {str(index): row["record_id"] for index, row in enumerate(records, start=1)}
+    sent = [{**row, "record_id": key} for key, row in zip(keys, records)]
+    discarded = []
+    for attempt in range(1, JUDGE_ATTEMPTS + 1):
+        response = llm.client().responses.create(
+            model=os.getenv("OPENAI_JUDGE_MODEL", JUDGE_MODEL),
+            reasoning={"effort": os.getenv("OPENAI_JUDGE_REASONING_EFFORT", JUDGE_REASONING_EFFORT)},
+            text={"verbosity": "low", "format": {"type": "json_schema", "name": "funding_stage_judgments", "strict": True, "schema": RESULT_SCHEMA}},
+            max_output_tokens=12_000,
+            input=[{"role": "developer", "content": PROMPT}, {"role": "user", "content": json.dumps({"records": sent}, separators=(",", ":"))}],
+        )
+        judgments = json.loads(response.output_text)["results"]
+        if {row["record_id"] for row in judgments} == set(keys) and len(judgments) == len(records):
+            break
+        discarded.append(response.id)
+        if attempt == JUDGE_ATTEMPTS:
+            raise RuntimeError(f"{provider}: response records do not exactly match request after {attempt} tries")
+    judgments = [{**row, "record_id": keys[row["record_id"]]} for row in judgments]
     result = {"provider": provider, "response_id": response.id, "records": records, "judgments": judgments}
+    if discarded:
+        result["discarded_response_ids"] = discarded
     output.write_text(json.dumps(result, indent=2) + "\n")
     return result
 
@@ -157,14 +176,28 @@ def main() -> int:
     if args.only:
         providers = [provider for provider in providers if provider in {value.strip() for value in args.only.split(",")}]
     tasks = []
+    unasked = []
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for provider in providers:
         rows = []
+        ours = 0
         for case in cases:
             path = args.raw_dir / provider / f"{case['company_domain']}.json"
             if not path.exists():
                 raise RuntimeError(f"{provider}: no saved cell for {case['company_domain']}")
-            rows.append(record(case, json.loads(path.read_text())))
+            run = json.loads(path.read_text())
+            if run.get("error_class") == "ours":
+                ours += 1  # our own failure: not the vendor's answer; run_research asks the case again
+                continue
+            rows.append(record(case, run))
+        # The board reads every batch file, so an earlier run's batches go first, also for a provider not judged now.
+        for old in args.output_dir.glob(f"{provider}-*.json"):
+            if old.stem.removeprefix(f"{provider}-").isdigit():
+                old.unlink()
+        if ours:
+            # Judging the rest would put this setup on the board over fewer companies than the others.
+            unasked.append(f"{provider} ({ours} of {len(cases)})")
+            continue
         for index, group in enumerate(chunks(sorted(rows, key=lambda row: row["record_id"]), BATCH_SIZE), start=1):
             tasks.append((provider, group, args.output_dir / f"{provider}-{index}.json"))
     with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
@@ -172,6 +205,9 @@ def main() -> int:
         for future in as_completed(futures):
             result = future.result()
             print(json.dumps({"provider": result["provider"], "response_id": result["response_id"], "records": len(result["records"])}), flush=True)
+    if unasked:
+        print(f"not judged, our own failures left companies unasked: {', '.join(unasked)}; run that setup again first")
+        return 1
     return 0
 
 

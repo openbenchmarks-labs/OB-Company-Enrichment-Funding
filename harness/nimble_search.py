@@ -11,6 +11,7 @@ from datetime import date
 from typing import Any, Callable
 
 from harness import llm, nimble
+from harness.data_apis import OurFailure
 
 
 PROVIDERS = {"nimble-lite": "lite", "nimble-standard": "standard"}
@@ -126,7 +127,7 @@ def run(
     try:
         missing = [key for key in REQUIRED_ENV if not os.environ.get(key)] + llm.missing()
         if missing:
-            raise RuntimeError(f"{', '.join(missing)} is required")
+            raise OurFailure(f"{', '.join(missing)} is required")
         if checkpoint:
             checkpoint(audit)
         started = time.perf_counter()
@@ -153,7 +154,10 @@ def run(
         if checkpoint:
             checkpoint(audit)
         started = time.perf_counter()
-        response = llm.client(max_retries=0, timeout=EXTRACT_TIMEOUT).responses.create(**extraction_request)
+        try:
+            response = llm.client(max_retries=0, timeout=EXTRACT_TIMEOUT).responses.create(**extraction_request)
+        except Exception as exc:
+            raise OurFailure(f"our reader model: {type(exc).__name__}: {exc}") from exc
         audit["extraction"] = {
             "response_id": response.id, "status": response.status, "output_text": response.output_text,
             "usage": response.usage.model_dump() if response.usage else None,
@@ -164,8 +168,11 @@ def run(
         if checkpoint:
             checkpoint(audit)
         if response.status != "completed":
-            raise ValueError(f"Funding extraction did not complete: {response.status}")
-        value = validate_output(json.loads(response.output_text), schema)
+            raise OurFailure(f"our reader model did not complete: {response.status}")
+        try:
+            value = validate_output(json.loads(response.output_text), schema)
+        except ValueError as exc:
+            raise OurFailure(f"our reader model answered outside the schema: {exc}") from exc
         audit["status"] = "ok" if any(item is not None for item in value.values()) else "not_found"
         return value, audit
     except Exception as error:

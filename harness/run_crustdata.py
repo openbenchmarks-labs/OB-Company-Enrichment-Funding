@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from harness.cases import read_cases
-from harness.data_apis import load_environment
+from harness.data_apis import failure_class, load_environment
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,7 +119,7 @@ def main() -> int:
                     "provider": "crustdata", "case_slug": case["candidate_id"],
                     "input": {"company_name": case["company_name"], "domain": case["company_domain"]},
                     "source": "live_api", "completed_at": now(), "status": "error",
-                    "failure_reason": f"{type(error).__name__}: {error}",
+                    "failure_reason": f"{type(error).__name__}: {error}", "error_class": failure_class(error),
                     "latency_ms": round((time.perf_counter() - started) * 1000), "normalized": {},
                 })
         print(json.dumps({"batch": index // CHUNK_SIZE + 1, "of": (len(pending) + CHUNK_SIZE - 1) // CHUNK_SIZE, "saved": min(index + CHUNK_SIZE, len(pending))}), flush=True)
