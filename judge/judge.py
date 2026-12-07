@@ -6,6 +6,7 @@ one Responses API call per 50 records, and writes every judgment to runs/judgmen
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -134,14 +135,28 @@ def record(case: dict[str, str], run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def judge_signature(model: str, effort: str) -> dict[str, str]:
+    """Identify the judge model, reasoning effort, prompt, and output schema."""
+    return {
+        "judge_model": model,
+        "judge_reasoning_effort": effort,
+        "prompt_sha256": hashlib.sha256(PROMPT.encode("utf-8")).hexdigest(),
+        "schema_sha256": hashlib.sha256(
+            json.dumps(RESULT_SCHEMA, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
 def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[str, Any]:
     keys = {str(index): row["record_id"] for index, row in enumerate(records, start=1)}
     sent = [{**row, "record_id": key} for key, row in zip(keys, records)]
+    model = os.getenv("OPENAI_JUDGE_MODEL", JUDGE_MODEL)
+    effort = os.getenv("OPENAI_JUDGE_REASONING_EFFORT", JUDGE_REASONING_EFFORT)
     discarded = []
     for attempt in range(1, JUDGE_ATTEMPTS + 1):
         response = llm.client().responses.create(
-            model=os.getenv("OPENAI_JUDGE_MODEL", JUDGE_MODEL),
-            reasoning={"effort": os.getenv("OPENAI_JUDGE_REASONING_EFFORT", JUDGE_REASONING_EFFORT)},
+            model=model,
+            reasoning={"effort": effort},
             text={"verbosity": "low", "format": {"type": "json_schema", "name": "funding_stage_judgments", "strict": True, "schema": RESULT_SCHEMA}},
             max_output_tokens=12_000,
             input=[{"role": "developer", "content": PROMPT}, {"role": "user", "content": json.dumps({"records": sent}, separators=(",", ":"))}],
@@ -153,7 +168,13 @@ def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[st
         if attempt == JUDGE_ATTEMPTS:
             raise RuntimeError(f"{provider}: response records do not exactly match request after {attempt} tries")
     judgments = [{**row, "record_id": keys[row["record_id"]]} for row in judgments]
-    result = {"provider": provider, "response_id": response.id, "records": records, "judgments": judgments}
+    result = {
+        "provider": provider,
+        "response_id": response.id,
+        **judge_signature(model, effort),
+        "records": records,
+        "judgments": judgments,
+    }
     if discarded:
         result["discarded_response_ids"] = discarded
     output.write_text(json.dumps(result, indent=2) + "\n")
