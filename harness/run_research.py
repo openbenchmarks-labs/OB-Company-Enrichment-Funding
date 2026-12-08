@@ -125,9 +125,9 @@ def record_attempt(started: float, before: float, error: BaseException, wait: fl
 
 
 def not_ours_to_time(tries: list[dict[str, Any]]) -> float:
-    """Seconds of a call that were not the vendor working: our backoff waits, and tries our own rate limit refused (429).
-    A try that timed out or got a 5xx stays in: the vendor was working or failing on its side."""
-    return sum(t["wait_seconds"] + (t["seconds_after_connect"] if t["http_status"] == 429 else 0) for t in tries)
+    """Seconds of a call that are not the returned attempt: each failed try (5xx, timeout, 429) and the backoff we
+    waited after it. Poll sleeps are not here: while a vendor job runs, its time is the vendor's latency."""
+    return sum(t["wait_seconds"] + t["seconds_after_connect"] for t in tries)
 
 
 def not_sent(error: requests.RequestException) -> bool:
