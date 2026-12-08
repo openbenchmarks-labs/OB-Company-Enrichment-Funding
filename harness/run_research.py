@@ -125,9 +125,18 @@ def record_attempt(started: float, before: float, error: BaseException, wait: fl
 
 
 def not_ours_to_time(tries: list[dict[str, Any]]) -> float:
-    """Seconds of a call that were not the vendor working: our backoff waits, and tries our own rate limit refused (429).
-    A try that timed out or got a 5xx stays in: the vendor was working or failing on its side."""
-    return sum(t["wait_seconds"] + (t["seconds_after_connect"] if t["http_status"] == 429 else 0) for t in tries)
+    """Seconds of a call that are not the returned attempt: every failed try (5xx, timeout, 429 included) and the
+    backoff or poll interval we waited. Only the attempt that returned is the vendor's latency."""
+    return sum(t["wait_seconds"] + t["seconds_after_connect"] for t in tries)
+
+
+def poll_wait(seconds: float) -> None:
+    """Our pause between polls of a vendor job. It is logged so run_one can take it out of the latency."""
+    log = ATTEMPTS.get()
+    if log is not None:
+        log.append({"attempt": len(log) + 1, "seconds": 0.0, "wait_seconds": seconds, "seconds_after_connect": 0.0,
+                    "http_status": None, "failure": "poll interval (ours)"})
+    time.sleep(seconds)
 
 
 def not_sent(error: requests.RequestException) -> bool:
@@ -217,7 +226,7 @@ def parallel(case: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             result = None
         if result and (result.get("status") in {"completed", "succeeded"} or result.get("output")):
             return result["output"]["content"], {"created": created, "result": result}
-        time.sleep(5)
+        poll_wait(5)
     raise TimeoutError(f"Parallel Task {run_id} did not complete within three minutes")
 
 
@@ -246,7 +255,7 @@ def firecrawl(
             break
         if not job_id:
             raise ValueError(f"Firecrawl returned no data and no job id (status {status!r})")
-        time.sleep(5)
+        poll_wait(5)
         try:
             body = request_json(f"https://api.firecrawl.dev/v2/agent/{job_id}", headers)
         except HTTPError as error:
@@ -448,7 +457,7 @@ def exa_agent(case: dict[str, str], effort: str = EXA_AGENT_EFFORT) -> tuple[dic
             break
         if not run_id:
             raise ValueError(f"Exa agent returned no run id (status {status!r})")
-        time.sleep(5)
+        poll_wait(5)
         body = request_json(
             f"https://api.exa.ai/agent/runs/{run_id}", headers, timeout=EXA_AGENT_TIMEOUT_S
         )

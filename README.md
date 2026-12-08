@@ -63,6 +63,14 @@ keeps these measurements distinct from harness times. Firecrawl and ZoomInfo
 do not have a vendor clock in the saved replies; their harness times are not
 vendor-only. Older HTTP timings still include connection setup.
 
+Latency pass, one setup after another, one company at a time, after an untimed
+warm-up item per setup (that item is not counted): `python -m harness.latency
+--run fiber,exa --input data/sample.csv --out runs/latency`. `--dry-run` prints
+each runner command without calling anything. Writes `latency.md` and
+`latency.json` under `--out`; `python -m harness.latency runs/latency --write`
+rewrites them from saved replies. Crustdata and ZoomInfo batch many companies per
+request, so the pass does not run them.
+
 ## Related benchmarks
 
 - [OB-Company-Enrichment-Firmographics](https://github.com/openbenchmarks-labs/OB-Company-Enrichment-Firmographics): firmographic enrichment
