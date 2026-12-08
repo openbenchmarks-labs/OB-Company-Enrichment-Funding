@@ -64,6 +64,7 @@ def warm_up_files(directory: Path) -> frozenset[str]:
 def summarize(directory: Path) -> dict[str, Any]:
     statuses: Counter[str] = Counter()
     timings = defaultdict(dict)
+    model_ms: list[int] = []
     untimed = 0
     warm_up = warm_up_files(directory)
     for path in directory.glob("*.json"):
@@ -76,6 +77,9 @@ def summarize(directory: Path) -> dict[str, Any]:
         statuses[status] += 1
         if status != "ok":
             continue
+        extraction = (row.get("raw") or {}).get("extraction") or {}
+        if extraction.get("latency_ms") is not None:
+            model_ms.append(extraction["latency_ms"])
         basis, value = measured_latency(row)
         if value is None:
             untimed += 1
@@ -98,7 +102,8 @@ def summarize(directory: Path) -> dict[str, Any]:
             "p90_ms": p90(values),
             "stored_median_ms": median(originals) if originals else None,
         }
-    return {"rows": statuses.total(), "statuses": dict(statuses), "untimed_ok": untimed, "measurements": measurements}
+    return {"rows": statuses.total(), "statuses": dict(statuses), "untimed_ok": untimed, "measurements": measurements,
+            "model_median_ms": median(model_ms) if model_ms else None, "model_calls": len(model_ms)}
 
 
 def runner_command(setup: str, input_path: Path, out: Path, extra: list[str]) -> list[str]:
@@ -147,16 +152,20 @@ def write_report(raw_dir: Path) -> Path:
         "# Latency by setup", "",
         "Vendor call latency: successful calls only; our connection setup and failed tries left out. Poll waits stay in, "
         "because the vendor is still working during them. The untimed warm-up item is not counted. Jobs without a vendor "
-        "clock (Firecrawl agent) are timed by us, with an error bar of one 5 s poll step.", "",
-        "| Setup | Basis | Median ms | p90 ms | Timed calls | Items ok | Untimed ok |",
-        "|---|---|---|---|---|---|---|",
+        "clock (Firecrawl agent) are timed by us, with an error bar of one 5 s poll step. A setup that searches and then "
+        "reads the results with our extraction model has the search call as its vendor time and the model call in its "
+        "own column.", "",
+        "| Setup | Basis | Median ms | p90 ms | Timed calls | Items ok | Untimed ok | Extraction model median ms |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for setup, row in report.items():
         ok, untimed = row["statuses"].get("ok", 0), row["untimed_ok"]
+        model = "—" if row["model_median_ms"] is None else row["model_median_ms"]
         if not row["measurements"]:
-            lines.append(f"| {setup} | none | — | — | 0 | {ok} | {untimed} |")
+            lines.append(f"| {setup} | none | — | — | 0 | {ok} | {untimed} | {model} |")
         for method, m in row["measurements"].items():
-            lines.append(f"| {setup} | {method} | {m['median_ms']} | {m['p90_ms']} | {m['timed']} | {ok} | {untimed} |")
+            lines.append(f"| {setup} | {method} | {m['median_ms']} | {m['p90_ms']} | {m['timed']} | {ok} | {untimed} "
+                         f"| {model} |")
     path = raw_dir / "latency.md"
     path.write_text("\n".join(lines) + "\n")
     return path
