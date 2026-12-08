@@ -145,8 +145,9 @@ def write_report(raw_dir: Path) -> Path:
     (raw_dir / "latency.json").write_text(json.dumps(report, indent=2) + "\n")
     lines = [
         "# Latency by setup", "",
-        "Vendor call latency: successful calls only; our connection setup, failed tries and our poll waits left out. "
-        "The untimed warm-up item is not counted.", "",
+        "Vendor call latency: successful calls only; our connection setup and failed tries left out. Poll waits stay in, "
+        "because the vendor is still working during them. The untimed warm-up item is not counted. Jobs without a vendor "
+        "clock (Firecrawl agent) are timed by us, with an error bar of one 5 s poll step.", "",
         "| Setup | Basis | Median ms | p90 ms | Timed calls | Items ok | Untimed ok |",
         "|---|---|---|---|---|---|---|",
     ]
