@@ -137,7 +137,7 @@ def not_sent(error: requests.RequestException) -> bool:
     )
 
 
-def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | None = None, timeout: int = 180, attempts: int = MAX_ATTEMPTS) -> dict[str, Any]:
+def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | None = None, timeout: int = 180, attempts: int = MAX_ATTEMPTS, pending: frozenset[int] = frozenset()) -> dict[str, Any]:
     """POST/GET with backoff on rate limits and transient server errors.
 
     Without this a 429 is recorded as a permanent per-case failure. That is
@@ -150,7 +150,8 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
     the Exa Agent freshness run with "Connection reset by peer". A paid POST
     is repeated only after a connection failure before sending or a 429 refusal.
 
-    Honours Retry-After when the server sends it, otherwise exponential.
+    Honours Retry-After when the server sends it, otherwise exponential. A status in `pending` means a job is still
+    running: it is raised to the poller without being kept as a failed try, so its time stays the vendor's.
     """
     body = json.dumps(payload).encode() if payload is not None else None
     session = vendor_session()
@@ -170,6 +171,8 @@ def request_json(url: str, headers: dict[str, str], payload: dict[str, Any] | No
                     raise HTTPError(url, response.status_code, response.reason, response.headers, io.BytesIO(content))
                 return response.json()
         except HTTPError as error:
+            if error.code in pending:
+                raise
             # A redirect or 5xx can follow accepted work; do not replay it on resume.
             delivery_unknown = payload is not None and (300 <= error.code < 400 or error.code >= 500)
             if error.code not in RETRY_STATUSES or attempt == attempts or delivery_unknown:
@@ -210,15 +213,18 @@ def parallel(case: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     run_id = created["run_id"]
     for _ in range(36):
         try:
-            result = request_json(f"https://api.parallel.ai/v1/tasks/runs/{run_id}/result", headers)
+            # The result call holds until the run finishes, for up to 600 s, then answers 408; a shorter read timeout
+            # would cut a running job's wait into failed tries.
+            result = request_json(f"https://api.parallel.ai/v1/tasks/runs/{run_id}/result", headers, timeout=630,
+                                  pending=frozenset({202, 404, 408}))
         except HTTPError as error:
-            if error.code not in {202, 404}:
+            if error.code not in {202, 404, 408}:
                 raise
             result = None
         if result and (result.get("status") in {"completed", "succeeded"} or result.get("output")):
             return result["output"]["content"], {"created": created, "result": result}
         time.sleep(5)
-    raise TimeoutError(f"Parallel Task {run_id} did not complete within three minutes")
+    raise TimeoutError(f"Parallel Task {run_id} did not complete")
 
 
 def firecrawl(
@@ -248,7 +254,7 @@ def firecrawl(
             raise ValueError(f"Firecrawl returned no data and no job id (status {status!r})")
         time.sleep(5)
         try:
-            body = request_json(f"https://api.firecrawl.dev/v2/agent/{job_id}", headers)
+            body = request_json(f"https://api.firecrawl.dev/v2/agent/{job_id}", headers, pending=frozenset({404}))
         except HTTPError as error:
             # The job is not always queryable the instant its id comes back.
             # A 404 here is a race, not a missing job, and treating it as fatal
