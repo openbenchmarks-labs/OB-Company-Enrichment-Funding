@@ -371,7 +371,7 @@ def seltz_search(case: dict[str, str], scope: str = "web") -> tuple[dict[str, An
         return {field: None for field in OUTPUT_SCHEMA["properties"]}, audit
     started = time.perf_counter()
     try:
-        response = llm.client(max_retries=2, timeout=nimble_search.EXTRACT_TIMEOUT).responses.create(
+        response = llm.kept_client(2, nimble_search.EXTRACT_TIMEOUT).responses.create(
             **nimble_search.build_extraction_request(case, instruction(case), hits, OUTPUT_SCHEMA))
     except Exception as exc:
         raise OurFailure(f"our reader model: {type(exc).__name__}: {exc}") from exc

@@ -6,6 +6,7 @@ names in this repo are deployment names.
 """
 from __future__ import annotations
 
+import functools
 import os
 from typing import Any
 
@@ -28,3 +29,21 @@ def client(**options: Any) -> Any:
     if provider() == "azure":
         return OpenAI(base_url=os.environ["AZURE_OPENAI_BASE_URL"].rstrip("/"), api_key=os.environ["AZURE_OPENAI_API_KEY"], **options)
     return OpenAI(api_key=os.environ["OPENAI_API_KEY"], **options)
+
+
+@functools.cache
+def kept_client(max_retries: int, timeout: float) -> Any:
+    """One client per process and settings, its connection kept open for 600 s: a new client per call opens a new
+    connection, so each extraction's time would hold a TLS handshake."""
+    import openai
+
+    try:  # openai 3 sends through httpx2, openai 2 through httpx
+        import httpx2 as transport
+
+        http_client = openai.DefaultHttpx2Client
+    except ImportError:
+        import httpx as transport
+
+        http_client = openai.DefaultHttpxClient
+    limits = transport.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=600)
+    return client(max_retries=max_retries, timeout=timeout, http_client=http_client(limits=limits))
