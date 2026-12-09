@@ -29,20 +29,28 @@ def measured_latency(row: dict[str, Any]) -> tuple[str, int | float | None]:
     raw = row.get("raw") or {}
     if provider in {"nimble-lite", "nimble-standard", "seltz-search-web"}:
         return "search_only", raw.get("search_latency_ms")
+    if provider in {"crustdata", "zoominfo"} and not row.get("batch_response_file"):
+        return "harness", None
+    return "harness", row.get("latency_ms")
+
+
+def vendor_clock(row: dict[str, Any]) -> int | None:
+    """An agent job's run time by the vendor's own timestamps. Not the published latency, which is our clock like
+    every other setup's; it is reported beside it as a check that our clock adds no more than its poll step."""
+    provider = row["provider"]
+    raw = row.get("raw") or {}
     if provider == "exa-agent":
         response = raw.get("response") or {}
-        return "vendor_clock", duration_ms(response.get("createdAt"), response.get("completedAt"))
+        return duration_ms(response.get("createdAt"), response.get("completedAt"))
     if provider == "parallel":
         run = (raw.get("result") or {}).get("run") or {}
-        return "vendor_clock", duration_ms(run.get("created_at"), run.get("modified_at"))
+        return duration_ms(run.get("created_at"), run.get("modified_at"))
     if provider in {"nimble-agents", "nimble-agents-medium"}:
         created = raw.get("create_response") or {}
         polls = raw.get("polls") or []
         finished = polls[-1] if polls else created
-        return "vendor_clock", duration_ms(created.get("created_at"), finished.get("completed_at"))
-    if provider in {"crustdata", "zoominfo"} and not row.get("batch_response_file"):
-        return "harness", None
-    return "harness", row.get("latency_ms")
+        return duration_ms(created.get("created_at"), finished.get("completed_at"))
+    return None
 
 
 WARM_UP_FILE = "warm_up.json"
@@ -64,6 +72,7 @@ def warm_up_files(directory: Path) -> frozenset[str]:
 def summarize(directory: Path) -> dict[str, Any]:
     statuses: Counter[str] = Counter()
     timings = defaultdict(dict)
+    model_ms: list[int] = []
     untimed = 0
     warm_up = warm_up_files(directory)
     for path in directory.glob("*.json"):
@@ -76,18 +85,22 @@ def summarize(directory: Path) -> dict[str, Any]:
         statuses[status] += 1
         if status != "ok":
             continue
+        extraction = (row.get("raw") or {}).get("extraction") or {}
+        if extraction.get("latency_ms") is not None:
+            model_ms.append(extraction["latency_ms"])
         basis, value = measured_latency(row)
         if value is None:
             untimed += 1
             continue
         batch = row.get("batch_response_file")
-        method = basis if basis == "vendor_clock" else (
-            f"{basis}_connection_adjusted" if row.get("connection_setup_excluded") else f"{basis}_wall"
-        )
+        method = f"{basis}_connection_adjusted" if row.get("connection_setup_excluded") else f"{basis}_wall"
         if batch:
             method += "_per_batch"
         original = row.get("latency_ms")
         timings[method][batch or path.name] = (value, original)
+        check = vendor_clock(row)
+        if check is not None:
+            timings["vendor_clock_check"][path.name] = (check, None)
     measurements: dict[str, Any] = {}
     for method, calls in sorted(timings.items()):
         values = [value for value, _ in calls.values()]
@@ -98,7 +111,8 @@ def summarize(directory: Path) -> dict[str, Any]:
             "p90_ms": p90(values),
             "stored_median_ms": median(originals) if originals else None,
         }
-    return {"rows": statuses.total(), "statuses": dict(statuses), "untimed_ok": untimed, "measurements": measurements}
+    return {"rows": statuses.total(), "statuses": dict(statuses), "untimed_ok": untimed, "measurements": measurements,
+            "model_median_ms": median(model_ms) if model_ms else None, "model_calls": len(model_ms)}
 
 
 def runner_command(setup: str, input_path: Path, out: Path, extra: list[str]) -> list[str]:
@@ -146,17 +160,24 @@ def write_report(raw_dir: Path) -> Path:
     lines = [
         "# Latency by setup", "",
         "Vendor call latency: successful calls only; our connection setup and failed tries left out. Poll waits stay in, "
-        "because the vendor is still working during them. The untimed warm-up item is not counted. Jobs without a vendor "
-        "clock (Firecrawl agent) are timed by us, with an error bar of one 5 s poll step.", "",
-        "| Setup | Basis | Median ms | p90 ms | Timed calls | Items ok | Untimed ok |",
-        "|---|---|---|---|---|---|---|",
+        "because the vendor is still working during them. The untimed warm-up item is not counted. Agent jobs (Parallel "
+        "Task, Exa agent, Nimble agents) are timed by us like every other setup, from the create request to the reply "
+        "that carries the finished result, polled every 2 s; their own run clock is the vendor_clock_check row, not a "
+        "latency. Jobs without a vendor "
+        "clock (Firecrawl agent) are timed by us, with an error bar of one 5 s poll step. A setup that searches and then "
+        "reads the results with our extraction model has the search call as its vendor time and the model call in its "
+        "own column.", "",
+        "| Setup | Basis | Median ms | p90 ms | Timed calls | Items ok | Untimed ok | Extraction model median ms |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for setup, row in report.items():
         ok, untimed = row["statuses"].get("ok", 0), row["untimed_ok"]
+        model = "—" if row["model_median_ms"] is None else row["model_median_ms"]
         if not row["measurements"]:
-            lines.append(f"| {setup} | none | — | — | 0 | {ok} | {untimed} |")
+            lines.append(f"| {setup} | none | — | — | 0 | {ok} | {untimed} | {model} |")
         for method, m in row["measurements"].items():
-            lines.append(f"| {setup} | {method} | {m['median_ms']} | {m['p90_ms']} | {m['timed']} | {ok} | {untimed} |")
+            lines.append(f"| {setup} | {method} | {m['median_ms']} | {m['p90_ms']} | {m['timed']} | {ok} | {untimed} "
+                         f"| {model} |")
     path = raw_dir / "latency.md"
     path.write_text("\n".join(lines) + "\n")
     return path

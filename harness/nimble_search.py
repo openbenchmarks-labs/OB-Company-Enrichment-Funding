@@ -157,7 +157,7 @@ def run(
             checkpoint(audit)
         started = time.perf_counter()
         try:
-            response = llm.client(max_retries=0, timeout=EXTRACT_TIMEOUT).responses.create(**extraction_request)
+            response = llm.kept_client(0, EXTRACT_TIMEOUT).responses.create(**extraction_request)
         except Exception as exc:
             raise OurFailure(f"our reader model: {type(exc).__name__}: {exc}") from exc
         audit["extraction"] = {
