@@ -82,7 +82,7 @@ EXA_AGENT_EFFORT = "medium"
 # No budget is sent. The API rejects one on a fixed effort with "budget is
 # currently supported only for metered efforts", and pinning the effort is
 # itself the cost control: medium is a flat $0.10 per request.
-EXA_AGENT_POLL_ATTEMPTS = 120
+EXA_AGENT_POLL_ATTEMPTS = 300  # a 2 s poll step, so a run is followed for 600 s
 EXA_AGENT_TIMEOUT_S = 600
 SELTZ_SYSTEM_PROMPT = (
     "You are a funding data extraction service. Answer only with a single JSON object "
@@ -223,7 +223,7 @@ def parallel(case: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             result = None
         if result and (result.get("status") in {"completed", "succeeded"} or result.get("output")):
             return result["output"]["content"], {"created": created, "result": result}
-        time.sleep(5)
+        time.sleep(2)
     raise TimeoutError(f"Parallel Task {run_id} did not complete")
 
 
@@ -454,7 +454,7 @@ def exa_agent(case: dict[str, str], effort: str = EXA_AGENT_EFFORT) -> tuple[dic
             break
         if not run_id:
             raise ValueError(f"Exa agent returned no run id (status {status!r})")
-        time.sleep(5)
+        time.sleep(2)
         body = request_json(
             f"https://api.exa.ai/agent/runs/{run_id}", headers, timeout=EXA_AGENT_TIMEOUT_S
         )
@@ -576,6 +576,8 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
     try:
         normalized, raw = (PROVIDERS[provider](case, checkpoint=checkpoint)
                            if provider in NIMBLE_PROVIDERS else PROVIDERS[provider](case))
+        # Nimble Agents retries inside its own poller; the pauses it waited there are ours too, like the failed tries
+        retry_waits = sum(r.get("backoff_seconds") or 0 for r in raw.get("http_retries") or []) if isinstance(raw, dict) else 0
         row = {
             "provider": provider,
             "case_slug": case["candidate_id"],
@@ -584,7 +586,7 @@ def run_one(provider: str, case: dict[str, str], raw_dir: Path | None = None) ->
             "completed_at": now(),
             "status": raw["status"] if provider in OWN_STATUS_PROVIDERS else "ok",
             "latency_ms": round((time.perf_counter() - started - (connect_seconds() - before)
-                                 - not_ours_to_time(tries)) * 1000),
+                                 - not_ours_to_time(tries) - retry_waits) * 1000),
             "connection_setup_excluded": True,
             "normalized": normalized,
             "raw": raw,

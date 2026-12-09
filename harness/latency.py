@@ -29,20 +29,28 @@ def measured_latency(row: dict[str, Any]) -> tuple[str, int | float | None]:
     raw = row.get("raw") or {}
     if provider in {"nimble-lite", "nimble-standard", "seltz-search-web"}:
         return "search_only", raw.get("search_latency_ms")
+    if provider in {"crustdata", "zoominfo"} and not row.get("batch_response_file"):
+        return "harness", None
+    return "harness", row.get("latency_ms")
+
+
+def vendor_clock(row: dict[str, Any]) -> int | None:
+    """An agent job's run time by the vendor's own timestamps. Not the published latency, which is our clock like
+    every other setup's; it is reported beside it as a check that our clock adds no more than its poll step."""
+    provider = row["provider"]
+    raw = row.get("raw") or {}
     if provider == "exa-agent":
         response = raw.get("response") or {}
-        return "vendor_clock", duration_ms(response.get("createdAt"), response.get("completedAt"))
+        return duration_ms(response.get("createdAt"), response.get("completedAt"))
     if provider == "parallel":
         run = (raw.get("result") or {}).get("run") or {}
-        return "vendor_clock", duration_ms(run.get("created_at"), run.get("modified_at"))
+        return duration_ms(run.get("created_at"), run.get("modified_at"))
     if provider in {"nimble-agents", "nimble-agents-medium"}:
         created = raw.get("create_response") or {}
         polls = raw.get("polls") or []
         finished = polls[-1] if polls else created
-        return "vendor_clock", duration_ms(created.get("created_at"), finished.get("completed_at"))
-    if provider in {"crustdata", "zoominfo"} and not row.get("batch_response_file"):
-        return "harness", None
-    return "harness", row.get("latency_ms")
+        return duration_ms(created.get("created_at"), finished.get("completed_at"))
+    return None
 
 
 WARM_UP_FILE = "warm_up.json"
@@ -85,13 +93,14 @@ def summarize(directory: Path) -> dict[str, Any]:
             untimed += 1
             continue
         batch = row.get("batch_response_file")
-        method = basis if basis == "vendor_clock" else (
-            f"{basis}_connection_adjusted" if row.get("connection_setup_excluded") else f"{basis}_wall"
-        )
+        method = f"{basis}_connection_adjusted" if row.get("connection_setup_excluded") else f"{basis}_wall"
         if batch:
             method += "_per_batch"
         original = row.get("latency_ms")
         timings[method][batch or path.name] = (value, original)
+        check = vendor_clock(row)
+        if check is not None:
+            timings["vendor_clock_check"][path.name] = (check, None)
     measurements: dict[str, Any] = {}
     for method, calls in sorted(timings.items()):
         values = [value for value, _ in calls.values()]
@@ -151,7 +160,10 @@ def write_report(raw_dir: Path) -> Path:
     lines = [
         "# Latency by setup", "",
         "Vendor call latency: successful calls only; our connection setup and failed tries left out. Poll waits stay in, "
-        "because the vendor is still working during them. The untimed warm-up item is not counted. Jobs without a vendor "
+        "because the vendor is still working during them. The untimed warm-up item is not counted. Agent jobs (Parallel "
+        "Task, Exa agent, Nimble agents) are timed by us like every other setup, from the create request to the reply "
+        "that carries the finished result, polled every 2 s; their own run clock is the vendor_clock_check row, not a "
+        "latency. Jobs without a vendor "
         "clock (Firecrawl agent) are timed by us, with an error bar of one 5 s poll step. A setup that searches and then "
         "reads the results with our extraction model has the search call as its vendor time and the model call in its "
         "own column.", "",
