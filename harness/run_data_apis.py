@@ -127,10 +127,18 @@ def first_value(value: Any) -> Any:
     return value
 
 
-def latest_round(rounds: Any, *, date_key: str, stage_key: str, amount_key: str) -> dict[str, Any]:
+def stage_words(value: Any) -> str:
+    return " ".join(word for word in re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).split() if word != "round")
+
+
+def latest_round(rounds: Any, *, date_key: str, stage_key: str, amount_key: str, vendor_stage: Any = None) -> dict[str, Any]:
     rows = [row for row in rounds or [] if isinstance(row, dict)]
-    rows.sort(key=lambda row: str(row.get(date_key) or ""), reverse=True)
-    row = rows[0] if rows else {}
+    rows.sort(key=lambda row: str(row.get(date_key) or "")[:10], reverse=True)
+    # Several rounds can share the newest day (a Series B and a credit line announced together). The vendor's own
+    # current-stage field names the one it counts, so it settles the tie; otherwise the vendor's order stands.
+    newest = [row for row in rows if str(row.get(date_key) or "")[:10] == str(rows[0].get(date_key) or "")[:10]] if rows else []
+    named = [row for row in newest if vendor_stage and stage_words(row.get(stage_key)) == stage_words(vendor_stage)]
+    row = named[0] if named else (rows[0] if rows else {})
     return {
         "latest_stage": row.get(stage_key),
         "latest_date": row.get(date_key),
@@ -149,7 +157,7 @@ def normalize(provider: str, raw: dict[str, Any]) -> dict[str, Any]:
                   or row.get("latest_funding_consensus") or row.get("funding_stage")]
         item = funded[0] if funded else (matches[0] if matches else {})
         rounds = item.get("full_funding_rounds") or item.get("funding_rounds") or []
-        result = latest_round(rounds, date_key="round_date", stage_key="round_type", amount_key="round_raised_usd")
+        result = latest_round(rounds, date_key="round_date", stage_key="round_type", amount_key="round_raised_usd", vendor_stage=item.get("funding_stage"))
         if not result["latest_stage"]:
             result["latest_stage"] = first_value(item.get("latest_funding_consensus")) or item.get("funding_stage")
         result["total_raised"] = first_value(item.get("total_funding_consensus"))
@@ -157,18 +165,23 @@ def normalize(provider: str, raw: dict[str, Any]) -> dict[str, Any]:
     if provider == "predictleads":
         records = [row.get("attributes") or {} for row in response.get("data") or [] if isinstance(row, dict)]
         records.sort(key=lambda row: str(row.get("effective_date") or row.get("found_at") or ""), reverse=True)
-        # A later re-report of a round can carry no financing type; the newest event that names one is the round.
+        # A later re-report of a round can carry no financing type; the newest event that names one is the round. On
+        # that event's day, a generic record PredictLeads leaves unnormalized ("funding", "investment") gives way to
+        # one it normalized.
         typed = [row for row in records if row.get("financing_type_normalized") or row.get("financing_type")]
         record = typed[0] if typed else (records[0] if records else {})
+        day = str(record.get("effective_date") or record.get("found_at") or "")[:10]
+        record = next((row for row in typed if row.get("financing_type_normalized")
+                       and str(row.get("effective_date") or row.get("found_at") or "")[:10] == day), record)
         return {"latest_stage": record.get("financing_type_normalized") or record.get("financing_type"), "latest_date": record.get("effective_date"), "latest_date_observed_at": record.get("found_at"), "latest_amount": record.get("amount_normalized") or record.get("amount"), "total_raised": None, "round_count": len(records)}
     if provider == "apollo":
         item = response.get("organization") or {}
         events = [event for event in item.get("funding_events") or [] if isinstance(event, dict)]
-        result = latest_round(events, date_key="date", stage_key="type", amount_key="amount")
-        newest = max(events, key=lambda event: str(event.get("date") or ""), default={})
         org_date = item.get("latest_funding_round_date")
-        same_round = not org_date or str(newest.get("date") or "")[:10] == str(org_date)[:10]
-        if not same_round or newest.get("currency") not in ("$", "USD"):
+        result = latest_round(events, date_key="date", stage_key="type", amount_key="amount", vendor_stage=item.get("latest_funding_stage"))
+        # The amount belongs to the organization's latest round only when the event carrying it is dated that day. It
+        # is kept in the event's own currency, as every other setup's amount is.
+        if org_date and str(result["latest_date"] or "")[:10] != str(org_date)[:10]:
             result["latest_amount"] = None
         result["latest_stage"] = item.get("latest_funding_stage") or result["latest_stage"]
         result["latest_date"] = org_date or result["latest_date"]
