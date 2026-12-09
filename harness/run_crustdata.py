@@ -71,16 +71,35 @@ def main() -> int:
     parser.add_argument("--input", type=Path, default=INPUT)
     parser.add_argument("--raw-dir", type=Path, default=RAW)
     parser.add_argument("--batch-dir", type=Path, default=BATCH_RAW)
+    parser.add_argument("--limit", type=int, default=None, help="Only process this many pending domains.")
+    parser.add_argument("--dry-run", action="store_true", help="Show pending cases and configuration without calling Crustdata.")
     args = parser.parse_args()
     load_environment()
     raw, batch_raw = args.raw_dir, args.batch_dir
-    if not os.environ.get("CRUSTDATA_API_KEY"):
-        raise RuntimeError("CRUSTDATA_API_KEY is required")
+    if args.limit is not None and args.limit < 1:
+        raise RuntimeError("--limit must be at least 1")
     cases = read_cases(args.input)
     if not cases:
         raise RuntimeError(f"{args.input} has no rows")
     pending = [case for case in cases if not is_final(raw / f"{case['company_domain']}.json")]
-    print(json.dumps({"total": len(cases), "saved": len(cases) - len(pending), "pending": len(pending), "chunk_size": CHUNK_SIZE, "request_interval_seconds": REQUEST_INTERVAL_SECONDS}), flush=True)
+    saved = len(cases) - len(pending)
+    if args.limit is not None:
+        pending = pending[:args.limit]
+    missing_env = [] if os.environ.get("CRUSTDATA_API_KEY") else ["CRUSTDATA_API_KEY"]
+    print(json.dumps({
+        "total": len(cases),
+        "saved": saved,
+        "pending": len(pending),
+        "batches": (len(pending) + CHUNK_SIZE - 1) // CHUNK_SIZE,
+        "chunk_size": CHUNK_SIZE,
+        "request_interval_seconds": REQUEST_INTERVAL_SECONDS,
+        "dry_run": args.dry_run,
+        "missing_env": missing_env,
+    }), flush=True)
+    if args.dry_run:
+        return 0
+    if missing_env:
+        raise RuntimeError("CRUSTDATA_API_KEY is required")
     for index in range(0, len(pending), CHUNK_SIZE):
         group = pending[index:index + CHUNK_SIZE]
         before = connect_seconds()
