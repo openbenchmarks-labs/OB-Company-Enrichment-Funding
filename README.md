@@ -48,6 +48,12 @@ Calls below are billed by each provider. `--dry-run` shows the plan and calls no
 .venv/bin/python -m judge.board
 ```
 
+The data API runner retries vendor failures only when requested, e.g.
+`--retry-status timeout,transport_error` for request timeouts (including HTTP
+408) and connection failures. HTTP 401/403 (`auth_error`) and 402
+(`payment_required`) are our failures and are retried on the next run as before.
+Use `--retry-dns-errors` to also pick up older saved DNS or network-unreachable failures.
+
 ### Latency
 
 Run one setup at a time; use `--concurrency 1` for research APIs. HTTP workers
