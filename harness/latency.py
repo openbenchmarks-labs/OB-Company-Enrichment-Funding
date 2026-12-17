@@ -42,7 +42,7 @@ def vendor_clock(row: dict[str, Any]) -> int | None:
     if provider == "exa-agent":
         response = raw.get("response") or {}
         return duration_ms(response.get("createdAt"), response.get("completedAt"))
-    if provider == "parallel":
+    if provider in {"parallel", "parallel-pro"}:
         run = (raw.get("result") or {}).get("run") or {}
         return duration_ms(run.get("created_at"), run.get("modified_at"))
     if provider in {"nimble-agents", "nimble-agents-medium", "nimble-agents-low"}:
