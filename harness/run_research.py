@@ -489,14 +489,15 @@ def nimble_funding(case: dict[str, str], depth: str, checkpoint: Callable[[dict[
     )
 
 
-def nimble_agent_funding(case: dict[str, str], checkpoint: Callable[[dict[str, Any]], None] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+def nimble_agent_funding(case: dict[str, str], checkpoint: Callable[[dict[str, Any]], None] | None = None,
+                         effort: str = nimble_agents.EFFORT) -> tuple[dict[str, Any], dict[str, Any]]:
     return nimble_agents.run(
         case, query=instruction(case), schema=OUTPUT_SCHEMA,
-        request=partial(request_json, attempts=1), checkpoint=checkpoint,
+        request=partial(request_json, attempts=1), checkpoint=checkpoint, effort=effort,
     )
 
 
-NIMBLE_PROVIDERS = frozenset({*nimble_search.PROVIDERS, nimble_agents.VENDOR_SLUG})
+NIMBLE_PROVIDERS = frozenset({*nimble_search.PROVIDERS, *nimble_agents.EFFORTS})
 # Providers whose answer comes from the extraction model, so they need Azure OpenAI or OpenAI credentials.
 EXTRACTION_PROVIDERS = frozenset({*nimble_search.PROVIDERS, "seltz-search-web"})
 # Providers that record their own ok / not_found status; the rest are "ok" whenever the call succeeds.
@@ -504,8 +505,8 @@ OWN_STATUS_PROVIDERS = NIMBLE_PROVIDERS | {"seltz-search-web"}
 
 
 def nimble_contract(provider: str, case: dict[str, str]) -> dict[str, Any]:
-    if provider == nimble_agents.VENDOR_SLUG:
-        return nimble_agents.contract(case, instruction(case), OUTPUT_SCHEMA)
+    if provider in nimble_agents.EFFORTS:
+        return nimble_agents.contract(case, instruction(case), OUTPUT_SCHEMA, nimble_agents.EFFORTS[provider])
     return nimble_search.contract(instruction(case), nimble_search.PROVIDERS[provider], OUTPUT_SCHEMA)
 
 
@@ -521,7 +522,7 @@ PROVIDERS = {
     "seltz-search-web": partial(seltz_search, scope="web"),
     "nimble-lite": partial(nimble_funding, depth="lite"),
     "nimble-standard": partial(nimble_funding, depth="standard"),
-    nimble_agents.VENDOR_SLUG: nimble_agent_funding,
+    **{slug: partial(nimble_agent_funding, effort=effort) for slug, effort in nimble_agents.EFFORTS.items()},
 }
 REQUIRED_ENV = {
     "exa": "EXA_API_KEY", "exa-instant": "EXA_API_KEY", "exa-agent": "EXA_API_KEY",
@@ -529,7 +530,7 @@ REQUIRED_ENV = {
     "firecrawl": "FIRECRAWL_API_KEY", "firecrawl-spark-2": "FIRECRAWL_API_KEY",
     "seltz-companies": "SELTZ_API_KEY", "seltz-news": "SELTZ_API_KEY", "seltz-search-web": "SELTZ_API_KEY",
     "nimble-lite": nimble_search.REQUIRED_ENV, "nimble-standard": nimble_search.REQUIRED_ENV,
-    nimble_agents.VENDOR_SLUG: nimble_agents.REQUIRED_ENV,
+    **{slug: nimble_agents.REQUIRED_ENV for slug in nimble_agents.EFFORTS},
 }
 DEFAULT_CONCURRENCY = {
     "exa": 12, "exa-instant": 12, "parallel": 8,
@@ -538,7 +539,7 @@ DEFAULT_CONCURRENCY = {
     "exa-agent": 4, "firecrawl": 4, "firecrawl-spark-2": 4,
     "seltz-companies": 6, "seltz-news": 6, "seltz-search-web": 6,
     "nimble-lite": 4, "nimble-standard": 4,
-    nimble_agents.VENDOR_SLUG: nimble_agents.DEFAULT_CONCURRENCY,
+    **{slug: nimble_agents.DEFAULT_CONCURRENCY for slug in nimble_agents.EFFORTS},
 }
 
 

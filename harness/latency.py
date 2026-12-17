@@ -45,7 +45,7 @@ def vendor_clock(row: dict[str, Any]) -> int | None:
     if provider == "parallel":
         run = (raw.get("result") or {}).get("run") or {}
         return duration_ms(run.get("created_at"), run.get("modified_at"))
-    if provider in {"nimble-agents", "nimble-agents-medium"}:
+    if provider in {"nimble-agents", "nimble-agents-medium", "nimble-agents-low"}:
         created = raw.get("create_response") or {}
         polls = raw.get("polls") or []
         finished = polls[-1] if polls else created
