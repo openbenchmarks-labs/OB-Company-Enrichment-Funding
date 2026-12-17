@@ -15,12 +15,15 @@ from urllib.parse import quote, urlparse
 from harness.nimble_search import contract_hash, validate_output
 
 
+# One setup per agent effort. Each is its own setup on the board: the same request at a different effort.
+EFFORTS = {"nimble-agents-medium": "medium", "nimble-agents-low": "low"}
+NAMES = {"nimble-agents-medium": "Nimble Agents (medium)", "nimble-agents-low": "Nimble Agents (low)"}
 VENDOR_SLUG = "nimble-agents-medium"
-VENDOR_NAME = "Nimble Agents (medium)"
+VENDOR_NAME = NAMES[VENDOR_SLUG]
 REQUIRED_ENV = ("NIMBLE_API_KEY",)
 RUNS_URL = "https://sdk.nimbleway.com/v2/agents/runs"
 USE_CASE = "enrichment"
-EFFORT = "medium"
+EFFORT = EFFORTS[VENDOR_SLUG]
 RUN_TIMEOUT_S = 1800
 POLL_INTERVAL_S = 2
 REQUEST_TIMEOUT_S = 60
@@ -41,13 +44,13 @@ class FundingAgentError(RuntimeError):
         self.audit = audit
 
 
-def contract(case: dict[str, str], query: str, schema: dict[str, Any]) -> dict[str, Any]:
+def contract(case: dict[str, str], query: str, schema: dict[str, Any], effort: str = EFFORT) -> dict[str, Any]:
     return {
         "version": "funding-nimble-agents-v2",
         "request": {
             "method": "POST", "url": RUNS_URL,
             "body": {
-                "use_case": USE_CASE, "effort": EFFORT, "input": query,
+                "use_case": USE_CASE, "effort": effort, "input": query,
                 # Identity only; labels and prior agent memory are never supplied.
                 "input_data": {"primary_domain": case["company_domain"]},
                 "output_schema": schema,
@@ -130,12 +133,13 @@ def run(
     case: dict[str, str], *, query: str, schema: dict[str, Any],
     request: Callable[..., dict[str, Any]],
     checkpoint: Callable[[dict[str, Any]], None] | None = None,
+    effort: str = EFFORT,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     started = time.monotonic()
-    request_contract = contract(case, query, schema)
+    request_contract = contract(case, query, schema, effort)
     audit: dict[str, Any] = {
         "contract": request_contract, "contract_sha256": contract_hash(request_contract),
-        "request": request_contract["request"], "use_case": USE_CASE, "effort": EFFORT,
+        "request": request_contract["request"], "use_case": USE_CASE, "effort": effort,
         "status": "in_progress", "run_accepted": False, "polls": [], "sources": [],
         "http_retries": [],
         "cost_units": None, "cost_unit": "nimble_agent_run",
