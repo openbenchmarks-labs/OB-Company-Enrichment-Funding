@@ -11,6 +11,7 @@ from http.cookiejar import DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError
+from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
@@ -231,6 +232,14 @@ def fundable(domain: str) -> dict[str, Any]:
     )
 
 
+def startupseeker(domain: str) -> dict[str, Any]:
+    return request(
+        "GET", f"https://startup-seeker.com/api/v4/startups/{quote(domain, safe='')}",
+        headers={"Authorization": f"Bearer {os.environ['STARTUPSEEKER_API_KEY']}", "Accept": "application/json"},
+        params={"fields": "total_funding_usd", "expand": "funding_rounds"},
+    )
+
+
 PROVIDERS: dict[str, tuple[tuple[str, ...], Callable[[str], dict[str, Any]]]] = {
     "fiber": (("FIBER_API_KEY",), fiber),
     "predictleads": (("PREDICT_LEADS_API_KEY", "PREDICT_LEADS_API_TOKEN"), predictleads),
@@ -240,6 +249,7 @@ PROVIDERS: dict[str, tuple[tuple[str, ...], Callable[[str], dict[str, Any]]]] = 
     "explorium": (("EXPLORIUM_API_KEY",), explorium),
     "company-enrich": (("COMPANY_ENRICH_API_KEY",), company_enrich),
     "fundable": (("FUNDABLE_API_KEY",), fundable),
+    "startupseeker": (("STARTUPSEEKER_API_KEY",), startupseeker),
 }
 
 

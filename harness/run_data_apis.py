@@ -111,6 +111,8 @@ def status_for(provider: str, raw: dict[str, Any]) -> tuple[str, str | None]:
         return "not_found", "no funding enrichment"
     if provider == "company-enrich" and not response.get("id"):
         return "not_found", "no company"
+    if provider == "startupseeker" and not (response.get("data") or {}).get("id"):
+        return "not_found", "no startup"
     if provider == "fundable" and not ((response.get("data") or {}).get("company")):
         error = response.get("error")
         if isinstance(error, dict):
@@ -202,6 +204,21 @@ def normalize(provider: str, raw: dict[str, Any]) -> dict[str, Any]:
             "latest_amount": latest_deal.get("total_round_raised"),
             "total_raised": company.get("total_raised"),
             "round_count": company.get("num_funding_rounds"),
+        }
+    if provider == "startupseeker":
+        company = response.get("data") or {}
+        funding = company.get("funding_rounds") or {}
+        rounds = funding.get("data") or []
+        # StartupSeeker expands funding rounds in newest-first order.
+        latest = rounds[0] if rounds else {}
+        total = (funding.get("page") or {}).get("total") or {}
+        stage = latest.get("round_type")
+        return {
+            "latest_stage": stage.replace("_", " ") if stage else None,
+            "latest_date": latest.get("announced_at"),
+            "latest_amount": latest.get("amount_usd"),
+            "total_raised": company.get("total_funding_usd"),
+            "round_count": total.get("value") if total.get("exact") else None,
         }
     raise KeyError(provider)
 
