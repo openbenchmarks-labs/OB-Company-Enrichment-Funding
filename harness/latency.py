@@ -27,7 +27,7 @@ def duration_ms(start: str | None, finish: str | None) -> int | None:
 def measured_latency(row: dict[str, Any]) -> tuple[str, int | float | None]:
     provider = row["provider"]
     raw = row.get("raw") or {}
-    if provider in {"nimble-lite", "nimble-standard", "seltz-search-web"}:
+    if provider in {"nimble-lite", "nimble-standard", "seltz-search-web", "epochal-search"}:
         return "search_only", raw.get("search_latency_ms")
     if provider in {"crustdata", "zoominfo"} and not row.get("batch_response_file"):
         return "harness", None

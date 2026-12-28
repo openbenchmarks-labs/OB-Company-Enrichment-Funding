@@ -366,6 +366,13 @@ def seltz_search(case: dict[str, str], scope: str = "web") -> tuple[dict[str, An
              "snippet": d.get("content") or "\n".join(
                  (s.get("text") if isinstance(s, dict) else str(s)) for s in d.get("snippets") or [])}
             for d in (body.get("documents") or []) if isinstance(d, dict) and d.get("url")][: nimble_search.MAX_RESULTS]
+    return extract_from_hits(case, hits, audit)
+
+
+def extract_from_hits(case: dict[str, str], hits: list[dict[str, Any]],
+                      audit: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The Nimble extraction step (same prompt, model and settings) over one search setup's results: the funding
+    event is read from those results only. No results is not_found, with no model call."""
     audit.update(search_evidence=hits, sources=[h["url"] for h in hits])
     if not hits:
         audit["status"] = "not_found"
@@ -387,6 +394,43 @@ def seltz_search(case: dict[str, str], scope: str = "web") -> tuple[dict[str, An
         raise OurFailure(f"our reader model answered outside the schema: {exc}") from exc
     audit["status"] = "ok" if any(item is not None for item in value.values()) else "not_found"
     return value, audit
+
+
+EPOCHAL_SEARCH_URL = "https://api.epochal.com/v1/search"
+
+
+def epochal_snippet(item: dict[str, Any]) -> str:
+    """A result's snippet, then its Epochal World entity's properties as JSON when it has one (an organization's
+    profile carries `funding_rounds`), whole, so the reader model sees them. The same as finance live lookup."""
+    text = str(item.get("snippet") or "").strip()
+    entity = item.get("entity")
+    if not isinstance(entity, dict):
+        return text
+    data = json.dumps(entity.get("properties"), ensure_ascii=False, separators=(",", ":"))
+    label = f"Epochal World {entity.get('type') or 'entity'} data (updated {entity.get('updated_at') or 'unknown'}): "
+    return "\n".join(p for p in (text, label + data) if p)
+
+
+def epochal_search(case: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Epochal Live Search with evidence-only extraction, measured like Seltz Search and the Nimble search providers:
+    the same instruction as the query, 10 results, then the Nimble extraction step. Snippets only (include_text off),
+    no category, domain or date filter. A result that is an Epochal World page keeps its entity's properties in the
+    snippet (epochal_snippet), so an organization's funding_rounds reach the reader."""
+    headers = {"x-api-key": os.environ["EPOCHAL_API_KEY"], "Content-Type": "application/json"}
+    request_body = {"query": instruction(case), "num_results": nimble_search.MAX_RESULTS}
+    before = connect_seconds()
+    started = time.perf_counter()
+    body = request_json(EPOCHAL_SEARCH_URL, headers, request_body)
+    audit: dict[str, Any] = {"request": {"url": EPOCHAL_SEARCH_URL, "body": request_body},
+                             "raw_response": body,
+                             "search_latency_ms": round((time.perf_counter() - started - (connect_seconds() - before)
+                                                         - not_ours_to_time(ATTEMPTS.get() or [])) * 1000),
+                             "model": nimble_search.EXTRACT_MODEL, "reasoning_effort": nimble_search.REASONING_EFFORT}
+    results = [r for r in (body.get("results") or []) if isinstance(r, dict) and r.get("url")]
+    hits = [{"url": r["url"], "title": r.get("title"), "published_date": r.get("published_at"),
+             "snippet": epochal_snippet(r)} for r in results][: nimble_search.MAX_RESULTS]
+    audit["entities"] = [r["entity"].get("id") for r in results if isinstance(r.get("entity"), dict)]
+    return extract_from_hits(case, hits, audit)
 
 
 def exa_payload(case: dict[str, str], search_type: str) -> dict[str, Any]:
@@ -500,9 +544,9 @@ def nimble_agent_funding(case: dict[str, str], checkpoint: Callable[[dict[str, A
 
 NIMBLE_PROVIDERS = frozenset({*nimble_search.PROVIDERS, *nimble_agents.EFFORTS})
 # Providers whose answer comes from the extraction model, so they need Azure OpenAI or OpenAI credentials.
-EXTRACTION_PROVIDERS = frozenset({*nimble_search.PROVIDERS, "seltz-search-web"})
+EXTRACTION_PROVIDERS = frozenset({*nimble_search.PROVIDERS, "seltz-search-web", "epochal-search"})
 # Providers that record their own ok / not_found status; the rest are "ok" whenever the call succeeds.
-OWN_STATUS_PROVIDERS = NIMBLE_PROVIDERS | {"seltz-search-web"}
+OWN_STATUS_PROVIDERS = NIMBLE_PROVIDERS | {"seltz-search-web", "epochal-search"}
 
 
 def nimble_contract(provider: str, case: dict[str, str]) -> dict[str, Any]:
@@ -522,6 +566,7 @@ PROVIDERS = {
     "seltz-companies": partial(seltz, scope="companies"),
     "seltz-news": partial(seltz, scope="news"),
     "seltz-search-web": partial(seltz_search, scope="web"),
+    "epochal-search": epochal_search,
     "nimble-lite": partial(nimble_funding, depth="lite"),
     "nimble-standard": partial(nimble_funding, depth="standard"),
     **{slug: partial(nimble_agent_funding, effort=effort) for slug, effort in nimble_agents.EFFORTS.items()},
@@ -531,6 +576,7 @@ REQUIRED_ENV = {
     "parallel": "PARALLEL_API_KEY", "parallel-pro": "PARALLEL_API_KEY",
     "firecrawl": "FIRECRAWL_API_KEY", "firecrawl-spark-2": "FIRECRAWL_API_KEY",
     "seltz-companies": "SELTZ_API_KEY", "seltz-news": "SELTZ_API_KEY", "seltz-search-web": "SELTZ_API_KEY",
+    "epochal-search": "EPOCHAL_API_KEY",
     "nimble-lite": nimble_search.REQUIRED_ENV, "nimble-standard": nimble_search.REQUIRED_ENV,
     **{slug: nimble_agents.REQUIRED_ENV for slug in nimble_agents.EFFORTS},
 }
@@ -539,7 +585,7 @@ DEFAULT_CONCURRENCY = {
     # Agentic search runs are long and metered; keep these low until a smoke
     # test shows what each vendor tolerates.
     "exa-agent": 4, "firecrawl": 4, "firecrawl-spark-2": 4,
-    "seltz-companies": 6, "seltz-news": 6, "seltz-search-web": 6,
+    "seltz-companies": 6, "seltz-news": 6, "seltz-search-web": 6, "epochal-search": 6,
     "nimble-lite": 4, "nimble-standard": 4,
     **{slug: nimble_agents.DEFAULT_CONCURRENCY for slug in nimble_agents.EFFORTS},
 }

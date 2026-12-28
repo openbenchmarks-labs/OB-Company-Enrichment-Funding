@@ -19,7 +19,7 @@ Amount and date are not scored on their own. The judge reads them only for rule 
 | Kind | Providers | Code |
 |---|---|---|
 | Data APIs | `fiber`, `predictleads`, `apollo`, `people-data-labs`, `ocean`, `explorium`, `company-enrich`, `fundable` | `harness/data_apis.py`, `harness/run_data_apis.py` |
-| Research APIs | `exa`, `exa-instant`, `exa-agent`, `parallel`, `parallel-pro`, `firecrawl`, `firecrawl-spark-2`, `seltz-companies`, `seltz-news`, `seltz-search-web`, `nimble-lite`, `nimble-standard`, `nimble-agents-medium`, `nimble-agents-low` | `harness/run_research.py`, `harness/nimble*.py` |
+| Research APIs | `exa`, `exa-instant`, `exa-agent`, `parallel`, `parallel-pro`, `firecrawl`, `firecrawl-spark-2`, `seltz-companies`, `seltz-news`, `seltz-search-web`, `epochal-search`, `nimble-lite`, `nimble-standard`, `nimble-agents-medium`, `nimble-agents-low` | `harness/run_research.py`, `harness/nimble*.py` |
 | Batch APIs | `crustdata`, `zoominfo` | `harness/run_crustdata.py`, `harness/run_zoominfo.py` |
 
 ## Dataset
@@ -55,8 +55,8 @@ reuse connections and exclude measured connection setup from timing. Crustdata
 time is per API batch, not per company.
 
 Run `python -m harness.latency runs/raw` to summarize successful saved replies
-without calling providers or changing scores. For Nimble Search and Seltz Search
-Web, use the saved search time, not the time our reader took to extract an
+without calling providers or changing scores. For Nimble Search, Seltz Search
+Web and Epochal Search, use the saved search time, not the time our reader took to extract an
 answer. For Exa Agent, Parallel Task, and Nimble Agents, use the vendor's
 timestamps from job creation to completion, not our polling time. The report
 keeps these measurements distinct from harness times. Firecrawl and ZoomInfo
