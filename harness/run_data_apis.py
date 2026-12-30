@@ -3,8 +3,7 @@
 One worker processes each provider sequentially; providers run in parallel. Every
 completed attempt (including a rate limit or transport error) is atomically
 written as a separate raw-response file before the worker moves on. Resumes skip
-all existing cells by default. Reattempting a failed cell requires an explicit
-``--retry-status`` choice.
+existing cells unless the failure was ours or a retry option matches.
 """
 
 from __future__ import annotations
@@ -20,6 +19,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from requests.exceptions import ChunkedEncodingError, ConnectionError as RequestsConnectionError, Timeout
+from urllib3.exceptions import ReadTimeoutError
 
 from harness.cases import read_cases
 from harness.data_apis import PROVIDERS, failure_class, funding_paths, http_failure_class, load_environment
@@ -88,6 +90,12 @@ def status_for(provider: str, raw: dict[str, Any]) -> tuple[str, str | None]:
     code = current.get("http_status")
     if not isinstance(code, int):
         return "error", raw.get("error") or "response missing HTTP status"
+    if code in (401, 403):
+        return "auth_error", f"HTTP {code}"
+    if code == 402:
+        return "payment_required", "HTTP 402"
+    if code == 408:
+        return "timeout", "HTTP 408"
     if code == 429:
         return "rate_limited", "HTTP 429"
     if code == 404:
@@ -240,12 +248,24 @@ def retryable(path: Path, retry_statuses: set[str], retry_dns_errors: bool) -> b
         existing = json.loads(path.read_text())
         if existing.get("error_class") == "ours":
             return True  # our own failure is never final: the next run asks again
-        if retry_dns_errors and existing.get("status") == "error":
+        status = existing.get("status")
+        if retry_dns_errors and status in ("error", "transport_error"):
             reason = str(existing.get("failure_reason") or "")
-            return "NameResolutionError" in reason or "Network is unreachable" in reason
-        return bool(retry_statuses) and existing.get("status") in retry_statuses
+            if "NameResolutionError" in reason or "Network is unreachable" in reason:
+                return True
+        return status in retry_statuses
     except json.JSONDecodeError:
         return True
+
+
+def exception_status(exc: Exception) -> str:
+    if isinstance(exc, (Timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, RequestsConnectionError) and exc.args and isinstance(exc.args[0], ReadTimeoutError):
+        return "timeout"
+    if isinstance(exc, (RequestsConnectionError, ConnectionError, ChunkedEncodingError)):
+        return "transport_error"
+    return "error"
 
 
 def run_provider(provider: str, cases: list[dict[str, str]], retry_statuses: set[str], retry_dns_errors: bool, dry_run: bool) -> dict[str, int]:
@@ -271,7 +291,7 @@ def run_provider(provider: str, cases: list[dict[str, str]], retry_statuses: set
             raw = call(case["company_domain"])
             row = record(case, provider, raw, source="live_api")
         except Exception as exc:
-            row = {"provider": provider, "case_slug": case["candidate_id"], "input": {"company_name": case["company_name"], "domain": case["company_domain"]}, "source": "live_api", "completed_at": now_iso(), "status": "error", "failure_reason": f"{type(exc).__name__}: {exc}", "error_class": failure_class(exc), "latency_ms": None, "normalized": {}, "funding_related_paths": [], "raw": None}
+            row = {"provider": provider, "case_slug": case["candidate_id"], "input": {"company_name": case["company_name"], "domain": case["company_domain"]}, "source": "live_api", "completed_at": now_iso(), "status": exception_status(exc), "failure_reason": f"{type(exc).__name__}: {exc}", "error_class": failure_class(exc), "latency_ms": None, "normalized": {}, "funding_related_paths": [], "raw": None}
         if path.exists():
             previous = json.loads(path.read_text())
             row["prior_attempts"] = [*previous.get("prior_attempts", []), previous]
@@ -308,7 +328,7 @@ def main() -> int:
     parser.add_argument("--raw-dir", type=Path, default=None, help="Root for saved cells. Defaults to runs/raw.")
     parser.add_argument("--expect-cases", type=int, default=None, help="Fail unless the cohort has exactly this many rows.")
     parser.add_argument("--retry-status", help="explicit statuses to retry, e.g. rate_limited,server_error")
-    parser.add_argument("--retry-dns-errors", action="store_true", help="retry only saved NameResolutionError/network-unreachable cells; preserves prior attempt records")
+    parser.add_argument("--retry-dns-errors", action="store_true", help="also retry saved NameResolutionError/network-unreachable cells")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--refresh-normalized", action="store_true", help="re-read every saved successful reply with the current adapters; makes no API calls")
     args = parser.parse_args()
