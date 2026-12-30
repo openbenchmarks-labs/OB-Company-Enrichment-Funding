@@ -30,6 +30,9 @@ JUDGE_REASONING_EFFORT = "medium"
 # mapped back; a batch whose keys still come back wrong is asked again.
 JUDGE_ATTEMPTS = 3
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?=$|[T ])")
+_SERIES = re.compile(r"^series[\s_-]*[a-h](?![a-z])", re.IGNORECASE)
+# Rules 4-6 decide these keys; rule 7 covers every other non-Series key.
+_NOT_RULE7 = {"early_stage", "early stage", "undisclosed"}
 # Amounts reach the judge as plain numbers, the key's in its own currency. A vendor string that names a currency other
 # than a dollar sign or USD is not read and stays None.
 _AMOUNT = re.compile(r"^\s*(?:USD\s*|\$)?\s*([0-9]+(?:\.[0-9]+)?)\s*([KMB])?\s*(?:USD)?\s*$", re.IGNORECASE)
@@ -134,6 +137,22 @@ def record(case: dict[str, str], run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def rule7(record: dict[str, Any], judgment: dict[str, Any]) -> dict[str, Any]:
+    """Rule 7 in code: on a non-Series key, an exactly equal date or amount passes whatever stage the vendor stated,
+    as the dataset cards say. The model sometimes left this out while passing the same answer for other setups, so
+    the date and amount check no longer depends on it."""
+    truth, vendor = record["ground_truth"], record["vendor"]
+    stage = (truth.get("latest_stage") or "").strip()
+    if judgment["correct"] or not stage or _SERIES.match(stage) or stage.lower() in _NOT_RULE7:
+        return judgment
+    if truth.get("latest_announced_on") and day(truth["latest_announced_on"]) == vendor.get("latest_announced_on"):
+        return {**judgment, "correct": True, "decision_basis": "exact_date_match", "reason": "Rule 7 (code): dates exactly match."}
+    key_amount = usd_amount(truth.get("latest_amount"))
+    if key_amount is not None and key_amount == vendor.get("latest_amount"):
+        return {**judgment, "correct": True, "decision_basis": "exact_amount_match", "reason": "Rule 7 (code): amounts exactly match."}
+    return judgment
+
+
 def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[str, Any]:
     keys = {str(index): row["record_id"] for index, row in enumerate(records, start=1)}
     sent = [{**row, "record_id": key} for key, row in zip(keys, records)]
@@ -152,7 +171,8 @@ def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[st
         discarded.append(response.id)
         if attempt == JUDGE_ATTEMPTS:
             raise RuntimeError(f"{provider}: response records do not exactly match request after {attempt} tries")
-    judgments = [{**row, "record_id": keys[row["record_id"]]} for row in judgments]
+    by_key = dict(zip(keys, records))
+    judgments = [{**rule7(by_key[row["record_id"]], row), "record_id": keys[row["record_id"]]} for row in judgments]
     result = {"provider": provider, "response_id": response.id, "records": records, "judgments": judgments}
     if discarded:
         result["discarded_response_ids"] = discarded
