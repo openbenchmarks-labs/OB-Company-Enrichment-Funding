@@ -10,6 +10,7 @@ import json
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,11 @@ _DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?=$|[T ])")
 _AMOUNT = re.compile(r"^\s*(?:USD\s*|\$)?\s*([0-9]+(?:\.[0-9]+)?)\s*([KMB])?\s*(?:USD)?\s*$", re.IGNORECASE)
 _THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}\b)")
 _SCALE = {"K": 1e3, "M": 1e6, "B": 1e9}
+# Stale event check (stale_event()): a pass whose event is dated more than STALE_DAYS before the key's event is an
+# older round of the same stage, unless its amount is within SAME_ROUND_AMOUNT of the key's (the same round under an
+# earlier date, such as a first close or a Form D).
+STALE_DAYS = 365
+SAME_ROUND_AMOUNT = 0.10
 
 PROMPT = """You are a strict evaluator for a company-funding benchmark. Evaluate each record independently.
 
@@ -134,6 +140,39 @@ def record(case: dict[str, str], run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _date(value: Any) -> date | None:
+    try:
+        return date.fromisoformat(day(value)) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def stale_event(record: dict[str, Any], judgment: dict[str, Any]) -> dict[str, Any]:
+    """Turn a pass into a fail when the vendor's event is an older round of the same stage.
+
+    The model matches stages; dates and amounts only rescue a stage that does not match (rule 7). So an old event of
+    the same stage passed: a May 2025 credit line against a 1 Oct 2026 debt key, a 2024 Series A against a 2026
+    Series A key. Here, on any key with a stage and a date, a pass fails when the vendor's date is more than
+    STALE_DAYS before the key's and its amount is not within SAME_ROUND_AMOUNT of the key's. A pass with no vendor
+    date, or a newer date, is left as the model decided: an amount alone does not tell rounds apart (the same round
+    is often reported as a tranche or a total)."""
+    truth, vendor = record["ground_truth"], record["vendor"]
+    if not judgment.get("correct") or not (truth.get("latest_stage") or "").strip():
+        return judgment
+    key_day, vendor_day = _date(truth.get("latest_announced_on")), _date(vendor.get("latest_announced_on"))
+    if key_day is None or vendor_day is None or (key_day - vendor_day).days <= STALE_DAYS:
+        return judgment
+    key_amount, vendor_amount = usd_amount(truth.get("latest_amount")), usd_amount(vendor.get("latest_amount"))
+    if key_amount and vendor_amount and abs(vendor_amount - key_amount) <= SAME_ROUND_AMOUNT * key_amount:
+        return judgment
+    return {
+        **judgment,
+        "correct": False,
+        "decision_basis": "stale_event",
+        "reason": f"Stale event (code): vendor date {vendor_day} is {(key_day - vendor_day).days} days before the key's {key_day} and the amount does not match. Model: {judgment.get('reason', '')}",
+    }
+
+
 def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[str, Any]:
     keys = {str(index): row["record_id"] for index, row in enumerate(records, start=1)}
     sent = [{**row, "record_id": key} for key, row in zip(keys, records)]
@@ -152,7 +191,8 @@ def judge(provider: str, records: list[dict[str, Any]], output: Path) -> dict[st
         discarded.append(response.id)
         if attempt == JUDGE_ATTEMPTS:
             raise RuntimeError(f"{provider}: response records do not exactly match request after {attempt} tries")
-    judgments = [{**row, "record_id": keys[row["record_id"]]} for row in judgments]
+    by_key = dict(zip(keys, records))
+    judgments = [{**stale_event(by_key[row["record_id"]], row), "record_id": keys[row["record_id"]]} for row in judgments]
     result = {"provider": provider, "response_id": response.id, "records": records, "judgments": judgments}
     if discarded:
         result["discarded_response_ids"] = discarded
