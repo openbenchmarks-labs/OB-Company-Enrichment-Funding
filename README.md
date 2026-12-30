@@ -46,7 +46,10 @@ Calls below are billed by each provider. `--dry-run` shows the plan and calls no
 .venv/bin/python -m harness.run_zoominfo --run      # needs the ZoomInfo gtm CLI
 .venv/bin/python -m judge.judge                     # needs Azure OpenAI or OpenAI credentials
 .venv/bin/python -m judge.board
+.venv/bin/python -m judge.drift --run-date 2026-11-27   # keys that newer rounds may have overtaken
 ```
+
+A key is the latest round announced on or before the run date. `judge.drift` lists each company where at least three setups name an event dated more than 30 days after the key's date (and not after the run date), and each key with no date. It reads the saved judgments, calls nothing, and exits 1 when it lists any company: check those keys against their sources before the board is built.
 
 ### Latency
 
