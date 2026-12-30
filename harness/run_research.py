@@ -450,19 +450,32 @@ OPENAI_WEB_SEARCH_PROMPT = (
 )
 
 
-def openai_web_search(case: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """GPT-6.3 Astra with OpenAI's hosted web_search, one call, at most one search; the answer is the model's own."""
+# The model-only baseline beside it: the same model, call and question with no tool, so it answers from what it
+# already knows. It shows what one search adds; on raises filed days ago it should score close to nothing.
+MODEL_ONLY_PROMPT = (
+    "Give the supplied company's most recent funding event from what you already know. No search or page tools are "
+    "available. Match the exact company, not a namesake, parent, or subsidiary. Do not infer unsupported fields. Return "
+    "null for undisclosed or unknown fields. Distinguish a round's amount from valuation and cumulative funding. "
+    "Amounts are whole major-currency units, never millions or billions. Dates must be YYYY-MM-DD and currencies must "
+    "be ISO 4217 codes."
+)
+
+
+def openai_web_search(case: dict[str, str], search: bool = True) -> tuple[dict[str, Any], dict[str, Any]]:
+    """GPT-6.3 Astra, one call, the answer the model's own: with OpenAI's hosted web_search and at most one search, or
+    (search=False, the model-only baseline) with no tool at all."""
     from openai import OpenAI
 
-    request_body = {
+    request_body: dict[str, Any] = {
         "model": OPENAI_WEB_SEARCH_MODEL, "reasoning": {"effort": OPENAI_WEB_SEARCH_EFFORT},
-        "tools": [{"type": "web_search"}], "max_tool_calls": OPENAI_WEB_SEARCH_MAX_CALLS,
-        "parallel_tool_calls": False, "store": False, "max_output_tokens": 64_000,
-        "include": ["web_search_call.action.sources"],
-        "input": [{"role": "system", "content": OPENAI_WEB_SEARCH_PROMPT},
+        "store": False, "max_output_tokens": 64_000,
+        "input": [{"role": "system", "content": OPENAI_WEB_SEARCH_PROMPT if search else MODEL_ONLY_PROMPT},
                   {"role": "user", "content": instruction(case)}],
         "text": {"format": {"type": "json_schema", "name": "funding_event", "strict": True, "schema": OUTPUT_SCHEMA}},
     }
+    if search:
+        request_body.update(tools=[{"type": "web_search"}], max_tool_calls=OPENAI_WEB_SEARCH_MAX_CALLS,
+                            parallel_tool_calls=False, include=["web_search_call.action.sources"])
     client = OpenAI(api_key=os.environ["OPENAI_API_KEY"], base_url="https://api.openai.com/v1",
                     max_retries=3, timeout=OPENAI_WEB_SEARCH_TIMEOUT_S)
     response = client.responses.create(**request_body)
@@ -601,7 +614,7 @@ NIMBLE_PROVIDERS = frozenset({*nimble_search.PROVIDERS, *nimble_agents.EFFORTS})
 # Providers whose answer comes from the extraction model, so they need Azure OpenAI or OpenAI credentials.
 EXTRACTION_PROVIDERS = frozenset({*nimble_search.PROVIDERS, "seltz-search-web", "epochal-search"})
 # Providers that record their own ok / not_found status; the rest are "ok" whenever the call succeeds.
-OWN_STATUS_PROVIDERS = NIMBLE_PROVIDERS | {"seltz-search-web", "epochal-search", "astra-web-search"}
+OWN_STATUS_PROVIDERS = NIMBLE_PROVIDERS | {"seltz-search-web", "epochal-search", "astra-web-search", "astra-model-only"}
 
 
 def nimble_contract(provider: str, case: dict[str, str]) -> dict[str, Any]:
@@ -623,6 +636,7 @@ PROVIDERS = {
     "seltz-search-web": partial(seltz_search, scope="web"),
     "epochal-search": epochal_search,
     "astra-web-search": openai_web_search,
+    "astra-model-only": partial(openai_web_search, search=False),
     "nimble-lite": partial(nimble_funding, depth="lite"),
     "nimble-standard": partial(nimble_funding, depth="standard"),
     **{slug: partial(nimble_agent_funding, effort=effort) for slug, effort in nimble_agents.EFFORTS.items()},
@@ -633,7 +647,7 @@ REQUIRED_ENV = {
     "firecrawl": "FIRECRAWL_API_KEY", "firecrawl-spark-2": "FIRECRAWL_API_KEY",
     "seltz-companies": "SELTZ_API_KEY", "seltz-news": "SELTZ_API_KEY", "seltz-search-web": "SELTZ_API_KEY",
     "epochal-search": "EPOCHAL_API_KEY",
-    "astra-web-search": "OPENAI_API_KEY",
+    "astra-web-search": "OPENAI_API_KEY", "astra-model-only": "OPENAI_API_KEY",
     "nimble-lite": nimble_search.REQUIRED_ENV, "nimble-standard": nimble_search.REQUIRED_ENV,
     **{slug: nimble_agents.REQUIRED_ENV for slug in nimble_agents.EFFORTS},
 }
@@ -642,7 +656,7 @@ DEFAULT_CONCURRENCY = {
     # Agentic search runs are long and metered; keep these low until a smoke
     # test shows what each vendor tolerates.
     "exa-agent": 4, "firecrawl": 4, "firecrawl-spark-2": 4,
-    "seltz-companies": 6, "seltz-news": 6, "seltz-search-web": 6, "epochal-search": 6, "astra-web-search": 4,
+    "seltz-companies": 6, "seltz-news": 6, "seltz-search-web": 6, "epochal-search": 6, "astra-web-search": 4, "astra-model-only": 4,
     "nimble-lite": 4, "nimble-standard": 4,
     **{slug: nimble_agents.DEFAULT_CONCURRENCY for slug in nimble_agents.EFFORTS},
 }
